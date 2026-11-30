@@ -1,0 +1,6 @@
+import core from "grapheme/core"
+
+// The host binds a versioned invocation envelope to $input and state.current.
+query Normalize($input: Any) {
+  core.echo(message: "B")
+}
