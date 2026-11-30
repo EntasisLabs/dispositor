@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/dispositor-core", "crates/dispositor", "crates/dispositord", "crates/dispositor-grapheme"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
