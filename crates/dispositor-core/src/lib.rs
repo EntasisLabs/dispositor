@@ -78,3 +78,5 @@ mod tests {
         assert_eq!(result, Ok(payload));
     }
 }
+
+pub mod docket;
