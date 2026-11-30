@@ -1,0 +1,173 @@
+# Milestone-one native execution candidate
+
+The seeded engine-neutral transform contract is unchanged. `dispositor-core::docket`
+adds a strict version-one YAML model and immutable `IntegrationPlan`. Stasis is
+pinned at `c40adec2007c5dacf4fc46151d63f7e514195349`, package `stasis-rs`,
+`default-features = false`, `features = ["sqlite"]`. Its Grapheme integration is
+not enabled. This candidate intentionally uses a native fixture; the product
+owner integrates the independent Grapheme workstream later.
+
+## Run locally
+
+Use the repository's jobs=2, debug=0, incremental=false settings. Measure `df -h .`
+and `du -sh target` before builds; stop heavy builds below 10 GiB free or at ~2 GiB
+target. Only clean this checkout's generated target if necessary.
+
+```sh
+mkdir -p .scratch/tmp
+export TMPDIR="$PWD/.scratch/tmp"
+python3 examples/http-fixture.py
+# In another terminal in this same checkout:
+cargo run --locked -p dispositord -- validate examples/native-http.yaml
+cargo run --locked -p dispositord -- plan examples/native-http.yaml
+cargo run --locked -p dispositord -- run examples/native-http.yaml .scratch/dispositor.db
+# Poll runs at the next UTC minute. Or submit a webhook immediately:
+curl -i -H 'Content-Type: application/json' -H 'Idempotency-Key: example-event-1' \
+  --data '{"id":"example-record","payload":{"hello":"world"}}' \
+  http://127.0.0.1:8080/webhooks/fixture/two-page-http
+curl http://127.0.0.1:8080/inspect
+curl http://127.0.0.1:9010/stats
+cargo run --locked -p dispositord -- inspect .scratch/dispositor.db
+```
+
+`validate`/`plan` check the declaration contract; activation additionally checks
+registered adapters, SDK capacity and whether the schedule has a future occurrence.
+
+Host is loopback-only, not a production authenticated server. The built-in native
+reference is exactly `echo` / `native-fixture`. SDK embedders register their own
+`Arc<dyn Transform>` against exact `ResolvedTransform` references, then use
+`activate_yaml`, `submit`/`poll`, `tick`, `process_once`, and `inspect`. Call `tick`
+periodically for recurring polls and call `process_once` in bounded worker loops.
+`process_once` also invokes Stasis stale-lease recovery; a crash can wait up to the
+30-second Stasis lease before work becomes eligible again. In-process SDK clones
+share worker/admission limits. Run one owning SDK/host per database for this slice;
+there is no claim of cluster-wide admission limits or distributed plan activation.
+
+## Wire and acknowledgment contracts
+
+Dockets reject unknown fields, unknown versions, empty/duplicate destination IDs,
+unpinned references, credential-bearing URL userinfo, non-HTTP URLs, invalid UTC
+cron, and out-of-range bounds. Canonical typed JSON (including defaults) is hashed
+for the plan revision. YAML whitespace/comments do not create new revisions.
+
+HTTP source response:
+
+```json
+{"records":[{"id":"stable-source-record-id","payload":{"any":"JSON"}}],"next_cursor":"opaque-token"}
+```
+
+The final page returns `next_cursor: null` or omits it. Subsequent requests use the
+same pinned URL with a `cursor` query parameter, not a remote-provided next URL.
+Record IDs must be nonempty, unique within a page and stable across source retries.
+Page count is bounded; reaching the bound with a non-null cursor is an explicit
+failure, not silent truncation. Source pages may be fetched again before their
+handoff commits. A source must provide a stable resumable snapshot for guarantees
+about *its changing data*. This slice does not persist a separate source snapshot
+or implement date windows/backfill.
+
+Webhook body is `{"id":"record-id","payload":...}`. Require `Idempotency-Key`;
+return 202 plus job ID only after Stasis admission commits. Admission keys are scoped
+to tenant/integration and use first-write-wins semantics, including across reload:
+reuse of an event key does not reprocess changed payloads. Use a new key for an
+intentional new run. Removed/inactive integrations reject new calls. SDK/host errors
+before durable admission do not produce an acceptance response.
+
+Destination 2xx confirms acceptance (not necessarily synchronous remote processing).
+408/429/5xx are retryable rejection, other HTTP statuses are permanent rejection,
+and transport errors are unknown outcomes. Redirects are disabled. Retries are
+bounded to three failed executions, scheduled by Stasis (200 ms requested delay in
+this fixture). Unknown outcomes can mean the remote accepted the request.
+
+## Atomic handoff and recovery
+
+```text
+PollPage(revision, run, cursor)
+  -- stage_child under the parent ExecutionGrant --> ProcessRecord x N
+  -- stage_child under that SAME grant -----------> next PollPage(cursor)
+  -- Stasis SQLite commit_execution(Success) -----> publish all + terminal parent
+
+ProcessRecord(revision, run, record_id, payload)
+  -- exact pinned native Transform -> normalized JSON
+  -- stage_child under SAME grant ----------------> Deliver x destinations
+  -- SQLite completion --------------------------> publish all + terminal record
+```
+
+A cursor is itself the payload of the next-page job; there is no separately advanced
+checkpoint that can outrun admitted records. SQLite stages are not runnable jobs.
+Completion publishes the entire child set and terminal parent in one transaction.
+An aborted completion publishes none. Stasis recovery retires the old execution's
+staging and reexecutes the parent under a new grant; deterministic logical child IDs
+prevent new logical identities on retry. Committed parents are not reexecuted.
+
+Normalized JSON is stored only in the delivery job payloads that need it. A failed
+B delivery retries its own job with that output and the same destination key; it
+does not rerun the transform or A. A transform may rerun if its own handoff never
+committed; transforms must be pure. No Dispositor queue, outbox or execution log is
+introduced. All execution state, attempts, receipts, grants and scheduling are Stasis.
+The only Dispositor tables are retained plan definitions and active configuration.
+
+**Remote accepted / local completion lost is a different case:** the recovery can
+resend that destination with exactly the same key and bytes. Without a remote
+idempotency store this produces duplicate remote effects. This is at-least-once,
+not exactly-once. The focused test deliberately uses a non-deduplicating fixture
+and observes two accepted requests for one logical delivery key.
+
+## Revisions, reload, bounds and inspection
+
+- Activate only after compile and exact transform registration succeed. Invalid
+  config or unavailable transform leaves previous activation unchanged.
+- Persist all plan revisions. No latest fallback and no automatic revision garbage
+  collection. On restart, embedder must register each native transform revision
+  still referenced by pending records. Delivery retries need no transform registry.
+- Activation/removal desired state and Stasis schedules reconcile before every
+  scheduler tick. A crash between config and schedule writes is repaired before
+  new materialization. A storage/reconciliation error is explicit; active desired
+  state may already be committed, so inspect it rather than assuming rollback.
+- Removal stops new webhook/poll admissions and disables recurring schedules;
+  queued jobs continue on pinned revisions. The file watcher rejects invalid
+  edits without stopping workers and treats missing files as removal.
+- Defaults: four worker lanes and four native blocking transform permits, max 32.
+  Permit remains with a running blocking transform even if its awaiting task is
+  canceled. Sync native functions cannot be force-preempted; fixture is bounded.
+  Stasis grant heartbeats occur every 10 seconds while executing.
+- Default intake high-watermark is 10,000 pending jobs, enforced for webhook/manual
+  poll intake and scheduler ticks. It is **not** a strict total job cap: already
+  admitted records may expand into at most 16 delivery children, and concurrent
+  bounded page handoffs can overshoot the high-watermark. Page backpressure defers
+  via Stasis without spending retry attempts. This slice does not claim tenant
+  fair queuing or cross-process admission reservations.
+- Each page is at most 100 records (below Stasis's 128 staged-effects limit), each
+  run at most 100 pages, and each record at most 16 destinations. Default HTTP/body
+  and transform-output limit is 1 MiB; HTTP timeout is 10 seconds. These limits bound
+  each individual fan-out and active work; retained history/plan storage is not
+  auto-pruned in this milestone.
+- Inspection reports active revisions and Stasis-correlated page/record/delivery
+  IDs, destination IDs, states, failures, fencing epoch, committed attempt count and
+  outcome classifications. Stasis `Job.attempts` counts *failures*; fencing epochs
+  are not counts of executions. Completed-attempt evidence is read from the Stasis
+  attempt store. Raw payloads, URLs, plugin error strings and credentials are not
+  included. SQLite payload storage itself is not encrypted.
+
+## Focused verification
+
+```sh
+TMPDIR="$PWD/.scratch/tmp" cargo test --locked \
+  -p dispositor-core -p dispositor -p dispositord -- --test-threads=2
+cargo fmt -p dispositor-core -p dispositor -p dispositord -- --check
+```
+
+Tests use localhost HTTP and temporary **file-backed** SQLite, not in-memory SQLite.
+The handoff probe rejects a SQLite completion statement after children were staged,
+reopens the DB and validates rollback plus an idempotent successful completion.
+The integration fault tests run a separate test-binary process and exit without
+Rust destructors immediately after rejected or successful completion. They cover
+both sides of both handoffs, then use Stasis recovery and a test clock to expire
+leases without sleeping 30 seconds. This tests rollback + abrupt restart, not an
+OS power-cut in the middle of a SQLite fsync or storage-device durability failure.
+The 100-record scheduled fixture checks two pages, 100 transform calls, 200 logical
+delivery keys and maximum concurrency 2 while eight callers contend for two lanes.
+The separate host test launches the real binary and exercises HTTP admission,
+invalid file reload, redacted inspection, process termination and SDK/CLI reopen.
+
+Grapheme/WASM, its exact bundle retention and Linux parity are **not** verified by
+this native candidate and remain with the parallel adapter assignment/owner merge.

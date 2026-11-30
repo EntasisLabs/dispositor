@@ -1,0 +1,17 @@
+version: 1
+tenant: fixture
+integration: two-page-http
+webhook: true
+transform:
+  entrypoint: echo
+  artifact_digest: native-fixture
+poll:
+  url: http://127.0.0.1:9010/records
+  schedule: '0 * * * * * *'
+  max_pages: 2
+  max_records_per_page: 50
+destinations:
+  - id: a
+    url: http://127.0.0.1:9010/a
+  - id: b
+    url: http://127.0.0.1:9010/b

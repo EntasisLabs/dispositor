@@ -1,0 +1,391 @@
+use crate::{
+    contracts::{
+        DeliveryOutcome, PlanRevision, ResolvedTransform, Transform, TransformFailureKind,
+        TransformInvocation,
+    },
+    sdk::{Options, key},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use stasis::{
+    application::runtime::{
+        job_context::{JobConsumeError, JobContext, JobResult},
+        sqlite_runtime::SqliteRuntime,
+        typed_job::{JobConsumer, encode_typed_payload},
+    },
+    domain::runtime::{job::NewJob, typed_contract::StasisJob},
+    ports::outbound::runtime::job_store::JobStore,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+
+pub(crate) struct Engine {
+    pub rt: SqliteRuntime,
+    pub transforms: RwLock<HashMap<ResolvedTransform, Arc<dyn Transform>>>,
+    pub blocking: Arc<Semaphore>,
+    pub client: reqwest::Client,
+    pub options: Options,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Work {
+    Page {
+        revision: String,
+        run: Option<String>,
+        cursor: Option<String>,
+        page: u32,
+    },
+    Record {
+        revision: String,
+        run: String,
+        record_id: String,
+        payload: Value,
+    },
+    Delivery {
+        revision: String,
+        run: String,
+        record_id: String,
+        destination: String,
+        output: Value,
+        idempotency_key: String,
+    },
+}
+impl Work {
+    pub fn revision(&self) -> &str {
+        match self {
+            Self::Page { revision, .. }
+            | Self::Record { revision, .. }
+            | Self::Delivery { revision, .. } => revision,
+        }
+    }
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::Page { .. } => "page",
+            Self::Record { .. } => "record",
+            Self::Delivery { .. } => "delivery",
+        }
+    }
+}
+impl StasisJob for Work {
+    const NAME: &'static str = "dispositor.work";
+    const VERSION: u32 = 1;
+    type Output = Value;
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    records: Vec<Record>,
+    next_cursor: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    id: String,
+    payload: Value,
+}
+fn fatal(s: &str) -> JobConsumeError {
+    JobConsumeError::Fatal(s.into())
+}
+fn retry(s: &str) -> JobConsumeError {
+    JobConsumeError::retry_after(Duration::from_millis(200), s)
+}
+
+impl Engine {
+    async fn body(&self, mut response: reqwest::Response) -> JobResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| retry("HTTP body read failed"))?
+        {
+            if bytes.len() + chunk.len() > self.options.max_body_bytes {
+                return Err(fatal("HTTP body exceeds configured limit"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+    async fn stage(&self, ctx: &JobContext, id: String, work: Work, run: &str) -> JobResult<()> {
+        // Child identity represents logical work, independent of execution attempts.
+        let grant = ctx
+            .execution_grant
+            .as_ref()
+            .ok_or_else(|| fatal("missing execution grant"))?;
+        self.rt
+            .job_store
+            .stage_child(
+                grant,
+                NewJob {
+                    id: id.clone(),
+                    queue: "default".into(),
+                    job_type: Work::NAME.into(),
+                    payload_ref: encode_typed_payload(&work)?,
+                    priority: 100,
+                    max_attempts: 3,
+                    idempotency_key: id,
+                    correlation_id: run.into(),
+                    causation_id: ctx.job_id.clone(),
+                    trace_id: run.into(),
+                    input_provenance: None,
+                    placement: Default::default(),
+                    scheduled_at: ctx.now(),
+                    backoff_policy: Default::default(),
+                }
+                .into_job(),
+            )
+            .await?;
+        Ok(())
+    }
+}
+impl Engine {
+    async fn execute(&self, work: Work, ctx: JobContext) -> JobResult<Value> {
+        let engine = self;
+        let plan = engine
+            .plan(work.revision())
+            .map_err(|_| fatal("missing or corrupt plan revision"))?;
+        let d = plan.docket();
+        match work {
+            Work::Page {
+                revision,
+                run,
+                cursor,
+                page,
+            } => {
+                let run = run.unwrap_or_else(|| ctx.job_id.clone());
+                let poll = d
+                    .poll
+                    .as_ref()
+                    .ok_or_else(|| fatal("poll not configured in revision"))?;
+                if page >= poll.max_pages {
+                    return Err(fatal("page limit exceeded"));
+                }
+                if engine.pending().await? + poll.max_records_per_page + 1
+                    > engine.options.max_pending
+                {
+                    return Err(JobConsumeError::Deferred {
+                        scheduled_at: ctx.now() + chrono::Duration::milliseconds(200),
+                        message: "page admission backpressure".into(),
+                    });
+                }
+                let mut request = engine.client.get(&poll.url);
+                if let Some(cursor) = &cursor {
+                    request = request.query(&[("cursor", cursor)]);
+                }
+                let response = request
+                    .send()
+                    .await
+                    .map_err(|_| retry("poll request failed"))?;
+                if !response.status().is_success() {
+                    return Err(
+                        if response.status().is_server_error() || response.status().as_u16() == 429
+                        {
+                            retry("poll retryable rejection")
+                        } else {
+                            fatal("poll permanent rejection")
+                        },
+                    );
+                }
+                let page_data: Page = serde_json::from_slice(&engine.body(response).await?)
+                    .map_err(|_| fatal("invalid poll response"))?;
+                if page_data.records.len() > poll.max_records_per_page {
+                    return Err(fatal("page record bound exceeded"));
+                }
+                if page_data
+                    .next_cursor
+                    .as_ref()
+                    .is_some_and(|s| s.len() > 2048 || Some(s) == cursor.as_ref())
+                {
+                    return Err(fatal("invalid or non-advancing cursor"));
+                }
+                if page_data.next_cursor.is_some() && page + 1 >= poll.max_pages {
+                    return Err(fatal("page bound reached before end"));
+                }
+                let mut seen = HashSet::new();
+                for r in &page_data.records {
+                    if r.id.is_empty() || r.id.len() > 256 || !seen.insert(&r.id) {
+                        return Err(fatal("invalid or duplicate page record id"));
+                    }
+                }
+                let count = page_data.records.len();
+                for r in page_data.records {
+                    let id = key(&["record", &revision, &run, &r.id]);
+                    engine
+                        .stage(
+                            &ctx,
+                            id,
+                            Work::Record {
+                                revision: revision.clone(),
+                                run: run.clone(),
+                                record_id: r.id,
+                                payload: r.payload,
+                            },
+                            &run,
+                        )
+                        .await?;
+                }
+                if let Some(cursor) = page_data.next_cursor {
+                    engine
+                        .stage(
+                            &ctx,
+                            key(&["page", &revision, &run, &cursor]),
+                            Work::Page {
+                                revision,
+                                run: Some(run.clone()),
+                                cursor: Some(cursor),
+                                page: page + 1,
+                            },
+                            &run,
+                        )
+                        .await?;
+                }
+                // Returning success commits *all* children, next cursor and parent atomically.
+                Ok(json!({"stage":"page","records_admitted":count,"page":page}))
+            }
+            Work::Record {
+                revision,
+                run,
+                record_id,
+                payload,
+            } => {
+                let reference = d.transform.resolved();
+                let transform = engine
+                    .transforms
+                    .read()
+                    .map_err(|_| fatal("transform registry unavailable"))?
+                    .get(&reference)
+                    .cloned()
+                    .ok_or_else(|| fatal("missing exact transform revision"))?;
+                let invocation = TransformInvocation {
+                    tenant: d.tenant.clone(),
+                    integration: d.integration.clone(),
+                    revision: PlanRevision(revision.clone()),
+                    record_id: record_id.clone(),
+                    transform: reference,
+                    payload,
+                };
+                let permit = engine
+                    .blocking
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| fatal("transform executor closed"))?;
+                // Permit belongs to the blocking call even if its awaiting future is canceled.
+                let output = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    transform.invoke(invocation)
+                })
+                .await
+                .map_err(|_| fatal("transform panicked"))?
+                .map_err(|failure| match failure.kind {
+                    TransformFailureKind::Retryable => retry("transform retryable failure"),
+                    TransformFailureKind::MissingRevision => {
+                        fatal("missing exact transform revision")
+                    }
+                    TransformFailureKind::CapabilityDenied => fatal("transform capability denied"),
+                    TransformFailureKind::Permanent => fatal("transform permanent failure"),
+                })?;
+                if serde_json::to_vec(&output)
+                    .map_err(|_| fatal("invalid transform output"))?
+                    .len()
+                    > engine.options.max_body_bytes
+                {
+                    return Err(fatal("transform output exceeds limit"));
+                }
+                for destination in &d.destinations {
+                    let identity = key(&[
+                        "delivery",
+                        &d.tenant,
+                        &d.integration,
+                        &revision,
+                        &run,
+                        &record_id,
+                        &destination.id,
+                    ]);
+                    engine
+                        .stage(
+                            &ctx,
+                            identity.clone(),
+                            Work::Delivery {
+                                revision: revision.clone(),
+                                run: run.clone(),
+                                record_id: record_id.clone(),
+                                destination: destination.id.clone(),
+                                output: output.clone(),
+                                idempotency_key: identity,
+                            },
+                            &run,
+                        )
+                        .await?;
+                }
+                Ok(json!({"stage":"record","deliveries_admitted":d.destinations.len()}))
+            }
+            Work::Delivery {
+                destination,
+                output,
+                idempotency_key,
+                ..
+            } => {
+                let dest = d
+                    .destinations
+                    .iter()
+                    .find(|x| x.id == destination)
+                    .ok_or_else(|| fatal("destination missing from pinned revision"))?;
+                let outcome = match engine
+                    .client
+                    .post(&dest.url)
+                    .header("Idempotency-Key", &idempotency_key)
+                    .json(&output)
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => DeliveryOutcome::Confirmed,
+                    Ok(response)
+                        if response.status().is_server_error()
+                            || matches!(response.status().as_u16(), 408 | 429) =>
+                    {
+                        DeliveryOutcome::RetryableRejection
+                    }
+                    Ok(_) => DeliveryOutcome::PermanentRejection,
+                    Err(_) => DeliveryOutcome::Unknown,
+                };
+                match outcome {
+                    DeliveryOutcome::Confirmed => Ok(
+                        json!({"stage":"delivery","outcome":"confirmed","destination":destination}),
+                    ),
+                    DeliveryOutcome::RetryableRejection => {
+                        Err(retry("delivery retryable rejection"))
+                    }
+                    DeliveryOutcome::PermanentRejection => {
+                        Err(fatal("delivery permanent rejection"))
+                    }
+                    DeliveryOutcome::Unknown => Err(retry(
+                        "delivery unknown outcome; remote acceptance possible",
+                    )),
+                }
+            }
+        }
+    }
+}
+
+// Renew Stasis authority while awaiting bounded transport or a native transform.
+// No private lease state or retry mechanism is maintained in Dispositor.
+#[async_trait::async_trait]
+impl JobConsumer<Work> for std::sync::Weak<Engine> {
+    async fn consume(&self, work: Work, ctx: JobContext) -> JobResult<Value> {
+        let engine = self.upgrade().ok_or_else(|| fatal("SDK closed"))?;
+        let execution = engine.execute(work, ctx.clone());
+        tokio::pin!(execution);
+        loop {
+            tokio::select! {
+                result=&mut execution=>return result,
+                _=tokio::time::sleep(Duration::from_secs(10))=>{
+                    ctx.heartbeat().await.map_err(|_|retry("execution authority renewal failed"))?;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,457 @@
+use crate::{
+    IntegrationPlan,
+    contracts::{
+        ResolvedTransform, Transform, TransformFailure, TransformInvocation,
+        docket::{Docket, compile},
+    },
+    execution::{Engine, Work},
+};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use stasis::{
+    application::runtime::{sqlite_runtime::SqliteRuntime, typed_job::encode_typed_payload},
+    domain::{
+        errors::{Result, StasisError},
+        runtime::{
+            job::{JobState, NewJob},
+            recurring::RecurringDefinition,
+        },
+    },
+    ports::outbound::runtime::{job_store::JobStore, recurring_store::RecurringStore},
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+use tokio::sync::{Mutex, Semaphore};
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Shared worker lanes and native blocking-transform permits, in 1..=32.
+    pub concurrency: usize,
+    /// Intake high-watermark, not a strict cap on already admitted fan-out.
+    pub max_pending: usize,
+    /// HTTP response, webhook payload and normalized-output byte bound.
+    pub max_body_bytes: usize,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            max_pending: 10000,
+            max_body_bytes: 1024 * 1024,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Sdk {
+    pub(crate) engine: Arc<Engine>,
+    intake: Arc<Mutex<()>>,
+    lanes: Arc<Semaphore>,
+}
+pub(crate) fn error(s: impl Into<String>) -> StasisError {
+    StasisError::PortFailure(s.into())
+}
+pub(crate) fn key(parts: &[&str]) -> String {
+    format!(
+        "dsp-{:x}",
+        Sha256::digest(serde_json::to_vec(parts).expect("string tuple"))
+    )
+}
+
+fn schedule_definition(plan: &IntegrationPlan) -> Result<Option<RecurringDefinition>> {
+    let Some(poll) = &plan.docket().poll else {
+        return Ok(None);
+    };
+    let mut schedule = RecurringDefinition {
+        id: format!("dispositor:{}", plan.revision().0),
+        queue: "default".into(),
+        job_type: "dispositor.work".into(),
+        payload_template_ref: encode_typed_payload(&Work::Page {
+            revision: plan.revision().0.clone(),
+            run: None,
+            cursor: None,
+            page: 0,
+        })?,
+        cron_expr: poll.schedule.clone(),
+        timezone: "UTC".into(),
+        jitter_seconds: 0,
+        enabled: true,
+        max_attempts: 3,
+        next_run_at: chrono::Utc::now(),
+        last_run_at: None,
+        lease_owner: None,
+        lease_expires_at: None,
+    };
+    schedule.next_run_at = schedule.compute_next_run_at(chrono::Utc::now())?;
+    Ok(Some(schedule))
+}
+
+impl Sdk {
+    pub fn open(path: &str, options: Options) -> Result<Self> {
+        if !(1..=32).contains(&options.concurrency)
+            || options.max_pending == 0
+            || options.max_body_bytes == 0
+            || options.max_body_bytes > 16 * 1024 * 1024
+        {
+            return Err(error("invalid SDK limits"));
+        }
+        let rt = SqliteRuntime::open_path(path)?;
+        Self::from_runtime(rt, options)
+    }
+    pub(crate) fn from_runtime(rt: SqliteRuntime, options: Options) -> Result<Self> {
+        let session = rt.job_store.session();
+        session.execute("CREATE TABLE IF NOT EXISTS dispositor_plan(revision TEXT PRIMARY KEY, docket TEXT NOT NULL)",[])?;
+        session.execute("CREATE TABLE IF NOT EXISTS dispositor_active(tenant TEXT NOT NULL,integration TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(tenant,integration))",[])?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| error("HTTP client initialization failed"))?;
+        let concurrency = options.concurrency;
+        let engine = Arc::new(Engine {
+            rt: rt.clone(),
+            transforms: RwLock::new(HashMap::new()),
+            blocking: Arc::new(Semaphore::new(concurrency)),
+            client,
+            options,
+        });
+        rt.register_consumer::<Work, _>(Arc::downgrade(&engine))?;
+        Ok(Self {
+            engine,
+            intake: Arc::new(Mutex::new(())),
+            lanes: Arc::new(Semaphore::new(concurrency)),
+        })
+    }
+    pub fn register_transform(
+        &self,
+        reference: ResolvedTransform,
+        transform: Arc<dyn Transform>,
+    ) -> Result<()> {
+        let mut registry = self
+            .engine
+            .transforms
+            .write()
+            .map_err(|_| error("transform registry poisoned"))?;
+        // Replacing an existing digest would silently change in-flight behavior.
+        if registry.contains_key(&reference) {
+            return Err(error("transform reference already registered"));
+        }
+        registry.insert(reference, transform);
+        Ok(())
+    }
+    pub async fn activate_yaml(&self, yaml: &str) -> Result<IntegrationPlan> {
+        let plan = crate::compile_yaml(yaml).map_err(error)?;
+        self.activate(&plan).await?;
+        Ok(plan)
+    }
+    pub async fn activate(&self, plan: &IntegrationPlan) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        if !self
+            .engine
+            .transforms
+            .read()
+            .map_err(|_| error("transform registry poisoned"))?
+            .contains_key(&plan.docket().transform.resolved())
+        {
+            return Err(error("missing exact transform revision"));
+        }
+        // Validate scheduler feasibility before committing desired state. A cron
+        // expression can parse correctly yet have no future occurrences.
+        let _ = schedule_definition(plan)?;
+        if plan
+            .docket()
+            .poll
+            .as_ref()
+            .is_some_and(|p| p.max_records_per_page + 2 > self.engine.options.max_pending)
+        {
+            return Err(error("poll page bound exceeds SDK admission capacity"));
+        }
+        let d = plan.docket();
+        let revision = &plan.revision().0;
+        let json = plan.canonical_json();
+        self.engine.rt.job_store.session().with_tx(|tx| {
+            tx.execute("INSERT OR IGNORE INTO dispositor_plan(revision,docket) VALUES (?1,?2)",[revision,&json]).map_err(|_|error("retain plan revision failed"))?;
+            tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
+            Ok(())
+        })?;
+        self.reconcile().await
+    }
+    pub fn active(&self, tenant: &str, integration: &str) -> Result<IntegrationPlan> {
+        let revision: Option<String> = self.engine.rt.job_store.session().query_opt(
+            "SELECT revision FROM dispositor_active WHERE tenant=?1 AND integration=?2",
+            [tenant, integration],
+            |r| r.get(0),
+        )?;
+        self.engine
+            .plan(&revision.ok_or_else(|| error("integration inactive"))?)
+    }
+    /// Stops intake and future schedules, without canceling any queued revision.
+    pub async fn remove(&self, tenant: &str, integration: &str) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        self.engine.rt.job_store.session().execute(
+            "DELETE FROM dispositor_active WHERE tenant=?1 AND integration=?2",
+            [tenant, integration],
+        )?;
+        self.reconcile().await
+    }
+    // Desired configuration is durable separately from execution. Reconcile before
+    // every scheduler tick and after reload, repairing a crash between these writes.
+    async fn reconcile(&self) -> Result<()> {
+        let revisions: Vec<String> = self.engine.rt.job_store.session().query_map(
+            "SELECT revision FROM dispositor_active",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut desired = HashMap::new();
+        for revision in revisions {
+            let plan = self.engine.plan(&revision)?;
+            if let Some(p) = &plan.docket().poll {
+                desired.insert(format!("dispositor:{revision}"), (plan.clone(), p.clone()));
+            }
+        }
+        let existing = self.engine.rt.recurring_store.list().await?;
+        for mut schedule in existing
+            .iter()
+            .filter(|s| s.id.starts_with("dispositor:"))
+            .cloned()
+        {
+            let enabled = desired.contains_key(&schedule.id);
+            if schedule.enabled != enabled {
+                schedule.enabled = enabled;
+                self.engine.rt.recurring_store.save(schedule).await?;
+            }
+        }
+        for (id, (plan, _poll)) in desired {
+            if existing.iter().any(|s| s.id == id) {
+                continue;
+            }
+            let schedule =
+                schedule_definition(&plan)?.ok_or_else(|| error("poll schedule missing"))?;
+            self.engine.rt.register_recurring(schedule).await?;
+        }
+        Ok(())
+    }
+    /// Stasis owns cron materialization, recovery, leases and backoff.
+    pub async fn tick(&self) -> Result<usize> {
+        let _guard = self.intake.lock().await;
+        self.reconcile().await?;
+        if self.engine.pending().await? >= self.engine.options.max_pending {
+            return Ok(0);
+        }
+        self.engine.rt.materialize_recurring_now("dispositor").await
+    }
+    /// Explicit poll run for embedded callers; a duplicate run key is a no-op.
+    pub async fn poll(&self, tenant: &str, integration: &str, run_key: &str) -> Result<String> {
+        let _guard = self.intake.lock().await;
+        if run_key.is_empty() || run_key.len() > 256 {
+            return Err(error("invalid poll run key"));
+        }
+        let plan = self.active(tenant, integration)?;
+        if plan.docket().poll.is_none() {
+            return Err(error("poll not configured"));
+        }
+        self.admit(
+            &plan,
+            Work::Page {
+                revision: plan.revision().0.clone(),
+                run: None,
+                cursor: None,
+                page: 0,
+            },
+            &["poll", tenant, integration, run_key],
+        )
+        .await
+    }
+    /// The HTTP host returns 202 only after this durable call succeeds.
+    pub async fn submit(
+        &self,
+        tenant: &str,
+        integration: &str,
+        event_key: &str,
+        record_id: &str,
+        payload: Value,
+    ) -> Result<String> {
+        let _guard = self.intake.lock().await;
+        if event_key.is_empty()
+            || event_key.len() > 256
+            || record_id.is_empty()
+            || record_id.len() > 256
+        {
+            return Err(error("invalid event/record identifier"));
+        }
+        if serde_json::to_vec(&payload)
+            .map_err(|_| error("invalid payload"))?
+            .len()
+            > self.engine.options.max_body_bytes
+        {
+            return Err(error("payload exceeds limit"));
+        }
+        let plan = self.active(tenant, integration)?;
+        if !plan.docket().webhook {
+            return Err(error("webhook not configured"));
+        }
+        let run = key(&["webhook", tenant, integration, event_key]);
+        self.admit(
+            &plan,
+            Work::Record {
+                revision: plan.revision().0.clone(),
+                run,
+                record_id: record_id.into(),
+                payload,
+            },
+            &["webhook", tenant, integration, event_key],
+        )
+        .await
+    }
+    async fn admit(&self, plan: &IntegrationPlan, work: Work, identity: &[&str]) -> Result<String> {
+        let id = key(identity);
+        if let Some(existing) = self
+            .engine
+            .rt
+            .job_store
+            .find_by_idempotency_key(&id)
+            .await?
+        {
+            return Ok(existing.id);
+        }
+        if self.engine.pending().await? >= self.engine.options.max_pending {
+            return Err(error("admission capacity exceeded"));
+        }
+        let job = NewJob {
+            id: id.clone(),
+            queue: "default".into(),
+            job_type: "dispositor.work".into(),
+            payload_ref: encode_typed_payload(&work)?,
+            priority: 100,
+            max_attempts: 3,
+            idempotency_key: id.clone(),
+            correlation_id: id.clone(),
+            causation_id: plan.revision().0.clone(),
+            trace_id: id.clone(),
+            input_provenance: None,
+            placement: Default::default(),
+            scheduled_at: chrono::Utc::now(),
+            backoff_policy: Default::default(),
+        }
+        .into_job();
+        self.engine
+            .rt
+            .job_store
+            .insert_if_new_idempotency_key(job)
+            .await
+    }
+    pub async fn process_once(&self, worker: &str) -> Result<Option<String>> {
+        let _lane = self
+            .lanes
+            .acquire()
+            .await
+            .map_err(|_| error("SDK closed"))?;
+        self.engine.rt.recover_stale_now().await?;
+        self.engine.rt.process_once_now("default", worker).await
+    }
+    pub async fn inspect(&self) -> Result<Inspection> {
+        let active: Vec<(String, String, String)> = self.engine.rt.job_store.session().query_map(
+            "SELECT tenant,integration,revision FROM dispositor_active ORDER BY tenant,integration",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut jobs = Vec::new();
+        for state in [
+            JobState::Enqueued,
+            JobState::Leased,
+            JobState::Running,
+            JobState::Succeeded,
+            JobState::Failed,
+            JobState::DeadLetter,
+            JobState::Canceled,
+        ] {
+            for job in self.engine.rt.job_store.list_by_state(state).await? {
+                let work: Option<Work> = serde_json::from_str::<
+                    stasis::domain::runtime::typed_contract::TypedJobEnvelope<Work>,
+                >(&job.payload_ref)
+                .ok()
+                .map(|e| e.payload);
+                let attempts = self.engine.rt.list_job_attempts(&job.id).await?;
+                jobs.push(JobInspection {
+                    id: job.id,
+                    correlation: job.correlation_id,
+                    causation: job.causation_id,
+                    state: format!("{:?}", job.state),
+                    failures: job.attempts,
+                    completed_attempts: attempts.len(),
+                    execution_epoch: job.execution_epoch,
+                    outcomes: attempts
+                        .iter()
+                        .map(|a| format!("{:?}", a.outcome))
+                        .collect(),
+                    revision: work.as_ref().map(|w| w.revision().to_owned()),
+                    kind: work.as_ref().map(|w| w.kind().to_owned()),
+                    destination: work.and_then(|w| {
+                        if let Work::Delivery { destination, .. } = w {
+                            Some(destination)
+                        } else {
+                            None
+                        }
+                    }),
+                    error: job.last_error,
+                });
+            }
+        }
+        jobs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Inspection { active, jobs })
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct Inspection {
+    pub active: Vec<(String, String, String)>,
+    pub jobs: Vec<JobInspection>,
+}
+#[derive(Debug, Serialize)]
+pub struct JobInspection {
+    pub id: String,
+    pub correlation: String,
+    pub causation: String,
+    pub revision: Option<String>,
+    pub kind: Option<String>,
+    pub destination: Option<String>,
+    pub state: String,
+    pub failures: u32,
+    pub completed_attempts: usize,
+    pub execution_epoch: u64,
+    pub outcomes: Vec<String>,
+    pub error: Option<String>,
+}
+/// Explicit native test fixture. Production hosts register their own exact refs.
+pub struct NativeEcho;
+impl Transform for NativeEcho {
+    fn invoke(&self, input: TransformInvocation) -> std::result::Result<Value, TransformFailure> {
+        Ok(input.payload)
+    }
+}
+
+impl Engine {
+    pub(crate) fn plan(&self, revision: &str) -> Result<IntegrationPlan> {
+        let json: Option<String> = self.rt.job_store.session().query_opt(
+            "SELECT docket FROM dispositor_plan WHERE revision=?1",
+            [revision],
+            |r| r.get(0),
+        )?;
+        let d: Docket = serde_json::from_str(&json.ok_or_else(|| error("missing plan revision"))?)
+            .map_err(|_| error("corrupt plan revision"))?;
+        let plan = compile(d).map_err(error)?;
+        if plan.revision().0 != revision {
+            return Err(error("plan revision digest mismatch"));
+        }
+        Ok(plan)
+    }
+    pub(crate) async fn pending(&self) -> Result<usize> {
+        let mut n = 0;
+        for state in [JobState::Enqueued, JobState::Running, JobState::Leased] {
+            n += self.rt.job_store.list_by_state(state).await?.len();
+        }
+        Ok(n)
+    }
+}
