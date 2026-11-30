@@ -25,6 +25,7 @@ use std::{
 #[derive(Default)]
 struct Remote {
     requests: Mutex<Vec<(String, String, Value)>>,
+    wire: Mutex<Vec<(String, Vec<u8>)>>,
     polls: AtomicUsize,
     fail_b: AtomicUsize,
 }
@@ -54,7 +55,7 @@ async fn deliver(
     State(r): State<Arc<Remote>>,
     axum::extract::Path(dest): axum::extract::Path<String>,
     h: HeaderMap,
-    Json(v): Json<Value>,
+    bytes: axum::body::Bytes,
 ) -> StatusCode {
     let key = h
         .get("Idempotency-Key")
@@ -62,6 +63,8 @@ async fn deliver(
         .to_str()
         .unwrap()
         .to_owned();
+    let v = serde_json::from_slice(&bytes).unwrap();
+    r.wire.lock().unwrap().push((key.clone(), bytes.to_vec()));
     r.requests.lock().unwrap().push((dest.clone(), key, v));
     if dest == "b"
         && r.fail_b
@@ -106,7 +109,10 @@ fn db(dir: &tempfile::TempDir) -> String {
     dir.path().join("fixture.db").to_str().unwrap().into()
 }
 async fn drain(sdk: &Sdk) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    drain_with_timeout(sdk, Duration::from_secs(20)).await;
+}
+async fn drain_with_timeout(sdk: &Sdk, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         for _ in 0..8 {
             sdk.process_once("test-worker").await.unwrap();
@@ -406,8 +412,14 @@ fn subprocess_worker() {
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let sdk = Sdk::open(&path, Options::default()).unwrap();
-        echo(&sdk, "native-fixture");
+        #[cfg(feature = "grapheme")]
+        let sdk = if let Some(root) = std::env::var_os("DISPOSITOR_CRASH_BUNDLES") {
+            combined::open(&path, std::path::Path::new(&root))
+        } else {
+            native_crash_sdk(&path)
+        };
+        #[cfg(not(feature = "grapheme"))]
+        let sdk = native_crash_sdk(&path);
         let result = sdk.process_once("crash-worker").await;
         if std::env::var("DISPOSITOR_EXPECT_ABORT").is_ok() {
             assert!(result.is_err(), "{result:?}");
@@ -417,11 +429,24 @@ fn subprocess_worker() {
         std::process::exit(86);
     });
 }
+fn native_crash_sdk(path: &str) -> Sdk {
+    let sdk = Sdk::open(path, Options::default()).unwrap();
+    echo(&sdk, "native-fixture");
+    sdk
+}
 async fn crash_worker(path: &str, abort: bool) {
+    crash_worker_with_bundles(path, abort, None).await;
+}
+async fn crash_worker_with_bundles(path: &str, abort: bool, root: Option<&std::path::Path>) {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "tests::subprocess_worker", "--nocapture"])
-        .env("DISPOSITOR_CRASH_DB", path);
+        .env("DISPOSITOR_CRASH_DB", path)
+        .env_remove("DISPOSITOR_CRASH_BUNDLES")
+        .env_remove("DISPOSITOR_EXPECT_ABORT");
+    if let Some(root) = root {
+        command.env("DISPOSITOR_CRASH_BUNDLES", root);
+    }
     if abort {
         command.env("DISPOSITOR_EXPECT_ABORT", "1");
     }
@@ -436,18 +461,23 @@ impl Clock for FutureClock {
         chrono::Utc::now() + chrono::Duration::seconds(60)
     }
 }
-fn recovered_sdk(path: &str) -> Sdk {
+fn recovered_runtime(path: &str) -> SqliteRuntime {
     let base = SqliteRuntime::open_path(path).unwrap();
-    let rt = SqliteRuntime::with_dependencies(
+    SqliteRuntime::with_dependencies(
         base.job_store.session(),
         Arc::new(FutureClock),
         base.id_generator(),
-    );
-    Sdk::from_runtime(rt, Options::default()).unwrap()
+    )
+}
+fn recovered_sdk(path: &str) -> Sdk {
+    Sdk::from_runtime(recovered_runtime(path), Options::default()).unwrap()
 }
 fn abort_completion(sdk: &Sdk, id: &str) {
-    // IDs are SDK hashes, not caller-supplied SQL fragments.
-    assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    // SDK hashes and Stasis recurring IDs use only this restricted alphabet.
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-:".contains(&b))
+    );
     sdk.engine.rt.job_store.session().execute(&format!("CREATE TRIGGER fail_completion BEFORE UPDATE ON runtime_job WHEN NEW.job_id='{id}' AND NEW.state='Succeeded' BEGIN SELECT RAISE(ABORT,'injected completion loss'); END"),[]).unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -705,3 +735,6 @@ fn consumer_registration_does_not_keep_database_engine_alive() {
     drop(sdk);
     assert!(weak.upgrade().is_none());
 }
+
+#[cfg(feature = "grapheme")]
+mod combined;

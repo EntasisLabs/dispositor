@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+grapheme = ["dep:dispositor-grapheme"]
+
 [dependencies]
+dispositor-grapheme = { path = "../dispositor-grapheme", optional = true }
 dispositor-core = { path = "../dispositor-core" }
 stasis = { package = "stasis-rs", git = "https://github.com/EntasisLabs/stasis", rev = "c40adec2007c5dacf4fc46151d63f7e514195349", default-features = false, features = ["sqlite"] }
 serde = { version = "1", features = ["derive"] }

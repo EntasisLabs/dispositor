@@ -89,6 +89,14 @@ impl BundleStore {
             artifact_digest: sha256(&artifact_bytes),
             modules: BTreeMap::new(),
         };
+        if modules
+            .values()
+            .map(|module| module.wasm.len())
+            .sum::<usize>()
+            > MAX_BLOB
+        {
+            return Err(permanent("bundle module bytes exceed limit"));
+        }
         for (name, module) in &modules {
             validate_wasm(&module.wasm)?;
             manifest.modules.insert(
@@ -138,8 +146,10 @@ impl BundleStore {
             serde_json::from_slice(&bytes).map_err(|_| permanent("invalid Grapheme artifact"))?;
         validate_contract(&manifest, &artifact)?;
         let mut modules = BTreeMap::new();
+        let mut remaining = MAX_BLOB;
         for (name, module) in &manifest.modules {
-            let bytes = self.read(&module.wasm_digest, MAX_BLOB)?;
+            let bytes = self.read(&module.wasm_digest, remaining)?;
+            remaining -= bytes.len();
             validate_wasm(&bytes)?;
             modules.insert(name.clone(), bytes);
         }

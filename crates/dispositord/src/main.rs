@@ -1,14 +1,22 @@
 //! Thin, loopback-only milestone fixture host. Embedders use the same SDK.
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path as RoutePath, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use dispositor::{NativeEcho, Options, Sdk, compile_yaml, contracts::ResolvedTransform};
+use dispositor_grapheme::{BundleStore, ExecutionLimits, GraphemeTransform, ModuleBytes};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Webhook {
@@ -17,7 +25,7 @@ struct Webhook {
 }
 async fn webhook(
     State(sdk): State<Sdk>,
-    Path((tenant, integration)): Path<(String, String)>,
+    RoutePath((tenant, integration)): RoutePath<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<Webhook>,
 ) -> (StatusCode, Json<Value>) {
@@ -47,14 +55,49 @@ async fn inspect(State(sdk): State<Sdk>) -> (StatusCode, Json<Value>) {
         ),
     }
 }
-fn open(db: &str, concurrency: usize) -> Result<Sdk, Box<dyn std::error::Error>> {
-    let sdk = Sdk::open(
-        db,
-        Options {
-            concurrency,
-            ..Default::default()
-        },
-    )?;
+// Avoid unbounded operator-file reads before the bridge's own byte limits.
+fn read_bounded(path: impl AsRef<Path>, limit: usize) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other("operator file exceeds byte limit"));
+    }
+    Ok(bytes)
+}
+fn read_docket(path: &str) -> io::Result<String> {
+    String::from_utf8(read_bounded(path, 64 * 1024)?)
+        .map_err(|_| io::Error::other("docket must be UTF-8"))
+}
+fn bridge_error(error: dispositor::contracts::TransformFailure) -> io::Error {
+    io::Error::other(error.message)
+}
+fn open(
+    db: &str,
+    concurrency: usize,
+    native_fixture: bool,
+) -> Result<Sdk, Box<dyn std::error::Error>> {
+    let options = Options {
+        concurrency,
+        ..Default::default()
+    };
+    if !native_fixture {
+        let dir =
+            std::env::var_os("DISPOSITOR_BUNDLE_DIR").ok_or("DISPOSITOR_BUNDLE_DIR required")?;
+        let policy = std::env::var_os("DISPOSITOR_MODULE_POLICY")
+            .ok_or("DISPOSITOR_MODULE_POLICY required")?;
+        let approved = serde_json::from_slice(&read_bounded(Path::new(&policy), 64 * 1024)?)
+            .map_err(|_| io::Error::other("invalid module policy JSON"))?;
+        let store = BundleStore::open(Path::new(&dir)).map_err(bridge_error)?;
+        let backend =
+            GraphemeTransform::with_trusted_modules(store, approved, ExecutionLimits::default())
+                .map_err(bridge_error)?;
+        return Ok(Sdk::open_with_transform(db, options, Arc::new(backend))?);
+    }
+    let sdk = Sdk::open(db, options)?;
     sdk.register_transform(
         ResolvedTransform {
             entrypoint: "echo".into(),
@@ -64,13 +107,18 @@ fn open(db: &str, concurrency: usize) -> Result<Sdk, Box<dyn std::error::Error>>
     )?;
     Ok(sdk)
 }
+async fn activate_docket(sdk: &Sdk, yaml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let plan = compile_yaml(yaml).map_err(io::Error::other)?;
+    sdk.activate_single(&plan).await?;
+    Ok(plan.revision().0.clone())
+}
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: dispositord validate|plan DOCKET; inspect DB; run DOCKET DB [127.0.0.1:8080] [workers=4]. Native fixture only: echo/native-fixture";
+    let usage = "usage: dispositord validate|plan DOCKET; inspect DB; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB [127.0.0.1:8080] [workers=4]. run requires DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
     match args.get(1).map(String::as_str) {
         Some("validate" | "plan") => {
-            let yaml = std::fs::read_to_string(args.get(2).ok_or(usage)?)?;
+            let yaml = read_docket(args.get(2).ok_or(usage)?)?;
             let plan = compile_yaml(&yaml).map_err(std::io::Error::other)?;
             if args[1] == "plan" {
                 println!(
@@ -83,9 +131,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("inspect") => println!(
             "{}",
-            serde_json::to_string_pretty(&open(args.get(2).ok_or(usage)?, 1)?.inspect().await?)?
+            serde_json::to_string_pretty(
+                &Sdk::open(args.get(2).ok_or(usage)?, Options::default())?
+                    .inspect()
+                    .await?
+            )?
         ),
-        Some("run") => {
+        Some("bundle-publish") if args.len() == 8 => {
+            let store = BundleStore::open(&args[2]).map_err(bridge_error)?;
+            let source = String::from_utf8(read_bounded(&args[3], 16 * 1024 * 1024)?)
+                .map_err(|_| io::Error::other("Grapheme source must be UTF-8"))?;
+            let wasm = read_bounded(&args[7], 16 * 1024 * 1024)?;
+            let module_digest = dispositor_grapheme::sha256(&wasm);
+            let modules = BTreeMap::from([(
+                args[5].clone(),
+                ModuleBytes {
+                    wasm,
+                    operations: [args[6].clone()].into(),
+                },
+            )]);
+            let reference = store
+                .compile_and_publish(&source, &args[4], modules)
+                .map_err(bridge_error)?;
+            println!(
+                "{}",
+                json!({"entrypoint":reference.entrypoint,"artifact_digest":reference.artifact_digest,"module_digest":module_digest})
+            );
+        }
+        Some("run" | "run-native-fixture") => {
             let file = args.get(2).ok_or(usage)?.clone();
             let db = args.get(3).ok_or(usage)?;
             let address: std::net::SocketAddr = args
@@ -99,33 +172,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let concurrency = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(4);
-            let sdk = open(db, concurrency)?;
-            let yaml = std::fs::read_to_string(&file)?;
-            let plan = sdk.activate_yaml(&yaml).await?;
-            let initial = (
-                plan.docket().tenant.clone(),
-                plan.docket().integration.clone(),
-            );
+            let sdk = open(db, concurrency, args[1] == "run-native-fixture")?;
+            let mut previous = match read_docket(&file) {
+                Ok(yaml) => {
+                    if let Err(rejected) = activate_docket(&sdk, &yaml).await {
+                        if sdk.resume_single().await.is_err() {
+                            return Err(rejected);
+                        }
+                        eprintln!("startup docket rejected; resumed verified active revision");
+                    }
+                    Some(yaml)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    sdk.clear_active().await?;
+                    None
+                }
+                Err(e) => return Err(e.into()),
+            };
             let watch_sdk = sdk.clone();
             let watcher = tokio::spawn(async move {
-                let mut previous = Some(yaml);
-                let mut identity = initial;
                 loop {
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    match std::fs::read_to_string(&file) {
+                    match read_docket(&file) {
                         Ok(text) if previous.as_ref() != Some(&text) => {
-                            match watch_sdk.activate_yaml(&text).await {
-                                Ok(p) => {
-                                    let new_identity =
-                                        (p.docket().tenant.clone(), p.docket().integration.clone());
-                                    if identity != new_identity
-                                        && watch_sdk.remove(&identity.0, &identity.1).await.is_err()
-                                    {
-                                        eprintln!("previous integration removal failed");
-                                    }
-                                    identity = new_identity;
-                                    eprintln!("activated {}", p.revision().0);
-                                }
+                            match activate_docket(&watch_sdk, &text).await {
+                                Ok(revision) => eprintln!("activated {revision}"),
                                 Err(_) => eprintln!(
                                     "reload rejected or schedule reconciliation failed; inspect active revision"
                                 ),
@@ -133,9 +204,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             previous = Some(text);
                         }
                         Err(e)
-                            if e.kind() == std::io::ErrorKind::NotFound
+                            if e.kind() == io::ErrorKind::NotFound
                                 && previous.is_some()
-                                && watch_sdk.remove(&identity.0, &identity.1).await.is_ok() =>
+                                && watch_sdk.clear_active().await.is_ok() =>
                         {
                             previous = None;
                             eprintln!("docket removed; existing work drains");

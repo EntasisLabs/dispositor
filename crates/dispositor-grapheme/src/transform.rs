@@ -1,6 +1,11 @@
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 
-use dispositor_core::{Transform, TransformFailure, TransformFailureKind, TransformInvocation};
+use dispositor_core::{
+    ResolvedTransform, Transform, TransformFailure, TransformFailureKind, TransformInvocation,
+};
 use grapheme_artifact::{Capability, CapabilityPolicy, ExecutionOutcome};
 use grapheme_runtime::{
     CapabilityCall, CapabilityHost, EffectKind, ExportedOp, HostCallError, ModuleAbi,
@@ -11,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    BundleStore,
+    BundleManifest, BundleStore,
     bundle::{MAX_BLOB, failure, permanent, storage},
 };
 
@@ -41,8 +46,16 @@ impl Default for ExecutionLimits {
 #[derive(Clone, Debug)]
 pub struct GraphemeTransform {
     store: BundleStore,
-    grants: BTreeSet<String>,
+    policy: ModulePolicy,
     limits: ExecutionLimits,
+}
+
+#[derive(Clone, Debug)]
+enum ModulePolicy {
+    // Embedders using this mode must already trust every bundle they invoke.
+    TrustedStore(BTreeSet<String>),
+    // For hosts accepting new dockets, each approved binary has its own grants.
+    Pinned(BTreeMap<String, BTreeSet<String>>),
 }
 
 #[derive(Serialize)]
@@ -69,9 +82,29 @@ struct CapabilityEnvelope {
 impl GraphemeTransform {
     /// Grants come from trusted host policy, not the bundle. Empty means deny all
     /// (unlike Grapheme's default empty allow-list, which means allow all).
+    /// This constructor is only for embedders whose store contains trusted code.
+    /// Standalone hosts should use `with_trusted_modules` instead.
     pub fn new(
         store: BundleStore,
         grants: BTreeSet<String>,
+        limits: ExecutionLimits,
+    ) -> Result<Self, TransformFailure> {
+        Self::with_policy(store, ModulePolicy::TrustedStore(grants), limits)
+    }
+
+    /// Only allow reviewed module digests. Each digest authorizes exactly the
+    /// named capabilities in its grant set. Keep old grants while work drains.
+    pub fn with_trusted_modules(
+        store: BundleStore,
+        approved: BTreeMap<String, BTreeSet<String>>,
+        limits: ExecutionLimits,
+    ) -> Result<Self, TransformFailure> {
+        Self::with_policy(store, ModulePolicy::Pinned(approved), limits)
+    }
+
+    fn with_policy(
+        store: BundleStore,
+        policy: ModulePolicy,
         limits: ExecutionLimits,
     ) -> Result<Self, TransformFailure> {
         if limits.max_steps == 0
@@ -87,9 +120,33 @@ impl GraphemeTransform {
         }
         Ok(Self {
             store,
-            grants,
+            policy,
             limits,
         })
+    }
+
+    fn module_grants(&self, digest: &str) -> Result<&BTreeSet<String>, TransformFailure> {
+        match &self.policy {
+            ModulePolicy::TrustedStore(grants) => Ok(grants),
+            ModulePolicy::Pinned(approved) => approved.get(digest).ok_or_else(|| {
+                failure(
+                    TransformFailureKind::CapabilityDenied,
+                    "portable module not trusted",
+                )
+            }),
+        }
+    }
+
+    fn verify_trust(&self, manifest: &BundleManifest) -> Result<(), TransformFailure> {
+        for module in manifest.modules.values() {
+            self.module_grants(&module.wasm_digest)?;
+        }
+        Ok(())
+    }
+
+    /// Verify the exact stored closure and trusted module digests without running code.
+    pub fn verify(&self, reference: &ResolvedTransform) -> Result<(), TransformFailure> {
+        self.verify_trust(&self.store.verify(reference)?)
     }
 }
 
@@ -111,6 +168,7 @@ impl Transform for GraphemeTransform {
         let envelope: Value =
             serde_json::from_slice(&bytes).map_err(|_| permanent("invalid input envelope"))?;
         let bundle = self.store.load(&input.transform)?;
+        self.verify_trust(&bundle.manifest)?;
 
         // SDK accepts paths, not verified in-memory bytes. Snapshot the already
         // verified bytes into a private invocation directory before binding them.
@@ -124,9 +182,10 @@ impl Transform for GraphemeTransform {
         for (name, spec) in &bundle.manifest.modules {
             let path = staging.path().join(format!("{name}.wasm"));
             fs::write(&path, &bundle.modules[name]).map_err(storage)?;
+            let grants = self.module_grants(&spec.wasm_digest)?;
             for op in &spec.operations {
                 let cap = format!("{name}.{op}");
-                if self.grants.contains(&cap) {
+                if grants.contains(&cap) {
                     allowed.push(Capability(cap));
                 }
             }
@@ -135,7 +194,7 @@ impl Transform for GraphemeTransform {
         if allowed.is_empty() {
             // Grapheme treats [] as unrestricted. This deliberately impossible
             // capability keeps the runtime allow-list fail-closed.
-            allowed.push(Capability("dispositor.__deny_all__".into()));
+            allowed.push(Capability(String::new()));
         }
         let engine = GraphemeEngine::builder()
             .with_verify_integrity(true)

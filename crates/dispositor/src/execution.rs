@@ -3,7 +3,7 @@ use crate::{
         DeliveryOutcome, PlanRevision, ResolvedTransform, Transform, TransformFailureKind,
         TransformInvocation,
     },
-    sdk::{Options, key},
+    sdk::{DurableTransform, Options, key, transform_error},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ use tokio::sync::Semaphore;
 pub(crate) struct Engine {
     pub rt: SqliteRuntime,
     pub transforms: RwLock<HashMap<ResolvedTransform, Arc<dyn Transform>>>,
+    pub backend: Option<Arc<dyn DurableTransform>>,
     pub blocking: Arc<Semaphore>,
     pub client: reqwest::Client,
     pub options: Options,
@@ -252,13 +253,17 @@ impl Engine {
                 payload,
             } => {
                 let reference = d.transform.resolved();
-                let transform = engine
-                    .transforms
-                    .read()
-                    .map_err(|_| fatal("transform registry unavailable"))?
-                    .get(&reference)
-                    .cloned()
-                    .ok_or_else(|| fatal("missing exact transform revision"))?;
+                let transform: Arc<dyn Transform> = if let Some(backend) = &engine.backend {
+                    backend.clone()
+                } else {
+                    engine
+                        .transforms
+                        .read()
+                        .map_err(|_| fatal("transform registry unavailable"))?
+                        .get(&reference)
+                        .cloned()
+                        .ok_or_else(|| fatal("missing exact transform revision"))?
+                };
                 let invocation = TransformInvocation {
                     tenant: d.tenant.clone(),
                     integration: d.integration.clone(),
@@ -280,13 +285,12 @@ impl Engine {
                 })
                 .await
                 .map_err(|_| fatal("transform panicked"))?
-                .map_err(|failure| match failure.kind {
-                    TransformFailureKind::Retryable => retry("transform retryable failure"),
-                    TransformFailureKind::MissingRevision => {
-                        fatal("missing exact transform revision")
+                .map_err(|failure| {
+                    let message = transform_error(failure.kind);
+                    match failure.kind {
+                        TransformFailureKind::Retryable => retry(message),
+                        _ => fatal(message),
                     }
-                    TransformFailureKind::CapabilityDenied => fatal("transform capability denied"),
-                    TransformFailureKind::Permanent => fatal("transform permanent failure"),
                 })?;
                 if serde_json::to_vec(&output)
                     .map_err(|_| fatal("invalid transform output"))?

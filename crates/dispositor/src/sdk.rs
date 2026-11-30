@@ -1,7 +1,7 @@
 use crate::{
     IntegrationPlan,
     contracts::{
-        ResolvedTransform, Transform, TransformFailure, TransformInvocation,
+        ResolvedTransform, Transform, TransformFailure, TransformFailureKind, TransformInvocation,
         docket::{Docket, compile},
     },
     execution::{Engine, Work},
@@ -45,6 +45,23 @@ impl Default for Options {
         }
     }
 }
+/// Trusted host backend for exact, durable transform references. Implementations
+/// must verify the referenced bytes on activation and resolve the same reference
+/// on invocation, never a mutable name or the latest installed revision.
+/// Both operations run on the SDK's bounded blocking executor.
+pub trait DurableTransform: Transform {
+    fn verify(&self, reference: &ResolvedTransform) -> std::result::Result<(), TransformFailure>;
+}
+
+pub(crate) fn transform_error(kind: TransformFailureKind) -> &'static str {
+    match kind {
+        TransformFailureKind::Retryable => "transform retryable failure",
+        TransformFailureKind::MissingRevision => "missing exact transform revision",
+        TransformFailureKind::CapabilityDenied => "transform capability denied",
+        TransformFailureKind::Permanent => "transform permanent failure",
+    }
+}
+
 #[derive(Clone)]
 pub struct Sdk {
     pub(crate) engine: Arc<Engine>,
@@ -91,6 +108,22 @@ fn schedule_definition(plan: &IntegrationPlan) -> Result<Option<RecurringDefinit
 
 impl Sdk {
     pub fn open(path: &str, options: Options) -> Result<Self> {
+        Self::open_inner(path, options, None)
+    }
+    /// Reopen the same database and durable backend on restart. All queued work
+    /// resolves against its retained plan, not the currently active docket.
+    pub fn open_with_transform(
+        path: &str,
+        options: Options,
+        backend: Arc<dyn DurableTransform>,
+    ) -> Result<Self> {
+        Self::open_inner(path, options, Some(backend))
+    }
+    fn open_inner(
+        path: &str,
+        options: Options,
+        backend: Option<Arc<dyn DurableTransform>>,
+    ) -> Result<Self> {
         if !(1..=32).contains(&options.concurrency)
             || options.max_pending == 0
             || options.max_body_bytes == 0
@@ -99,9 +132,17 @@ impl Sdk {
             return Err(error("invalid SDK limits"));
         }
         let rt = SqliteRuntime::open_path(path)?;
-        Self::from_runtime(rt, options)
+        Self::from_runtime_inner(rt, options, backend)
     }
+    #[cfg(test)]
     pub(crate) fn from_runtime(rt: SqliteRuntime, options: Options) -> Result<Self> {
+        Self::from_runtime_inner(rt, options, None)
+    }
+    pub(crate) fn from_runtime_inner(
+        rt: SqliteRuntime,
+        options: Options,
+        backend: Option<Arc<dyn DurableTransform>>,
+    ) -> Result<Self> {
         let session = rt.job_store.session();
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_plan(revision TEXT PRIMARY KEY, docket TEXT NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_active(tenant TEXT NOT NULL,integration TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(tenant,integration))",[])?;
@@ -114,6 +155,7 @@ impl Sdk {
         let engine = Arc::new(Engine {
             rt: rt.clone(),
             transforms: RwLock::new(HashMap::new()),
+            backend,
             blocking: Arc::new(Semaphore::new(concurrency)),
             client,
             options,
@@ -130,6 +172,11 @@ impl Sdk {
         reference: ResolvedTransform,
         transform: Arc<dyn Transform>,
     ) -> Result<()> {
+        if self.engine.backend.is_some() {
+            return Err(error(
+                "native registration disabled with durable transform backend",
+            ));
+        }
         let mut registry = self
             .engine
             .transforms
@@ -148,16 +195,44 @@ impl Sdk {
         Ok(plan)
     }
     pub async fn activate(&self, plan: &IntegrationPlan) -> Result<()> {
+        self.activate_inner(plan, false).await
+    }
+    /// Reconcile the only desired docket of a dedicated, single-docket host.
+    /// Validation happens before the active set changes; old plans are retained.
+    pub async fn activate_single(&self, plan: &IntegrationPlan) -> Result<()> {
+        self.activate_inner(plan, true).await
+    }
+    async fn activate_inner(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
         let _guard = self.intake.lock().await;
-        if !self
-            .engine
-            .transforms
-            .read()
-            .map_err(|_| error("transform registry poisoned"))?
-            .contains_key(&plan.docket().transform.resolved())
-        {
-            return Err(error("missing exact transform revision"));
-        }
+        self.validate_activation(plan).await?;
+        let d = plan.docket();
+        let revision = &plan.revision().0;
+        let json = plan.canonical_json();
+        self.engine.rt.job_store.session().with_tx(|tx| {
+            tx.execute("INSERT OR IGNORE INTO dispositor_plan(revision,docket) VALUES (?1,?2)",[revision,&json]).map_err(|_|error("retain plan revision failed"))?;
+            if exclusive {
+                tx.execute("DELETE FROM dispositor_active WHERE tenant<>?1 OR integration<>?2",[&d.tenant,&d.integration]).map_err(|_|error("replace active docket failed"))?;
+            }
+            tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
+            Ok(())
+        })?;
+        self.reconcile().await
+    }
+    /// Recover the last successfully activated docket after rejecting a startup
+    /// declaration. Never resurrect a removed docket or infer a latest bundle.
+    pub async fn resume_single(&self) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        let revisions = self.active_revisions()?;
+        let [revision] = revisions.as_slice() else {
+            return Err(error("exactly one retained active docket is required"));
+        };
+        let plan = self.engine.plan(revision)?;
+        self.validate_activation(&plan).await?;
+        self.reconcile().await
+    }
+    async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
+        self.verify_transform(plan.docket().transform.resolved())
+            .await?;
         // Validate scheduler feasibility before committing desired state. A cron
         // expression can parse correctly yet have no future occurrences.
         let _ = schedule_definition(plan)?;
@@ -169,15 +244,36 @@ impl Sdk {
         {
             return Err(error("poll page bound exceeds SDK admission capacity"));
         }
-        let d = plan.docket();
-        let revision = &plan.revision().0;
-        let json = plan.canonical_json();
-        self.engine.rt.job_store.session().with_tx(|tx| {
-            tx.execute("INSERT OR IGNORE INTO dispositor_plan(revision,docket) VALUES (?1,?2)",[revision,&json]).map_err(|_|error("retain plan revision failed"))?;
-            tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
+        Ok(())
+    }
+    async fn verify_transform(&self, reference: ResolvedTransform) -> Result<()> {
+        if let Some(backend) = &self.engine.backend {
+            let backend = backend.clone();
+            let permit = self
+                .engine
+                .blocking
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| error("transform executor closed"))?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                backend.verify(&reference)
+            })
+            .await
+            .map_err(|_| error("transform verification panicked"))?
+            .map_err(|failure| error(transform_error(failure.kind)))
+        } else if self
+            .engine
+            .transforms
+            .read()
+            .map_err(|_| error("transform registry poisoned"))?
+            .contains_key(&reference)
+        {
             Ok(())
-        })?;
-        self.reconcile().await
+        } else {
+            Err(error("missing exact transform revision"))
+        }
     }
     pub fn active(&self, tenant: &str, integration: &str) -> Result<IntegrationPlan> {
         let revision: Option<String> = self.engine.rt.job_store.session().query_opt(
@@ -197,14 +293,28 @@ impl Sdk {
         )?;
         self.reconcile().await
     }
-    // Desired configuration is durable separately from execution. Reconcile before
-    // every scheduler tick and after reload, repairing a crash between these writes.
-    async fn reconcile(&self) -> Result<()> {
-        let revisions: Vec<String> = self.engine.rt.job_store.session().query_map(
+    /// Clear desired state for a dedicated single-docket host, including when
+    /// the declaration was removed while the process was down. Work drains.
+    pub async fn clear_active(&self) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        self.engine
+            .rt
+            .job_store
+            .session()
+            .execute("DELETE FROM dispositor_active", [])?;
+        self.reconcile().await
+    }
+    fn active_revisions(&self) -> Result<Vec<String>> {
+        self.engine.rt.job_store.session().query_map(
             "SELECT revision FROM dispositor_active",
             [],
             |r| r.get(0),
-        )?;
+        )
+    }
+    // Desired configuration is durable separately from execution. Reconcile before
+    // every scheduler tick and after reload, repairing a crash between these writes.
+    async fn reconcile(&self) -> Result<()> {
+        let revisions = self.active_revisions()?;
         let mut desired = HashMap::new();
         for revision in revisions {
             let plan = self.engine.plan(&revision)?;

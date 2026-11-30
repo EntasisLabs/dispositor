@@ -1,11 +1,11 @@
-# Milestone-one native execution candidate
+# Milestone-one execution and portable bundles
 
 The seeded engine-neutral transform contract is unchanged. `dispositor-core::docket`
 adds a strict version-one YAML model and immutable `IntegrationPlan`. Stasis is
 pinned at `c40adec2007c5dacf4fc46151d63f7e514195349`, package `stasis-rs`,
 `default-features = false`, `features = ["sqlite"]`. Its Grapheme integration is
-not enabled. This candidate intentionally uses a native fixture; the product
-owner integrates the independent Grapheme workstream later.
+not enabled. The standalone host instead uses the independently pinned Grapheme
+bridge for its default `run` mode.
 
 ## Run locally
 
@@ -20,7 +20,7 @@ python3 examples/http-fixture.py
 # In another terminal in this same checkout:
 cargo run --locked -p dispositord -- validate examples/native-http.yaml
 cargo run --locked -p dispositord -- plan examples/native-http.yaml
-cargo run --locked -p dispositord -- run examples/native-http.yaml .scratch/dispositor.db
+cargo run --locked -p dispositord -- run-native-fixture examples/native-http.yaml .scratch/dispositor.db
 # Poll runs at the next UTC minute. Or submit a webhook immediately:
 curl -i -H 'Content-Type: application/json' -H 'Idempotency-Key: example-event-1' \
   --data '{"id":"example-record","payload":{"hello":"world"}}' \
@@ -148,12 +148,12 @@ and observes two accepted requests for one logical delivery key.
   attempt store. Raw payloads, URLs, plugin error strings and credentials are not
   included. SQLite payload storage itself is not encrypted.
 
-## Focused verification
+## Native execution regression checks
 
 ```sh
 TMPDIR="$PWD/.scratch/tmp" cargo test --locked \
-  -p dispositor-core -p dispositor -p dispositord -- --test-threads=2
-cargo fmt -p dispositor-core -p dispositor -p dispositord -- --check
+  -p dispositor-core -p dispositor -- --test-threads=2
+cargo fmt --all -- --check
 ```
 
 Tests use localhost HTTP and temporary **file-backed** SQLite, not in-memory SQLite.
@@ -169,5 +169,72 @@ delivery keys and maximum concurrency 2 while eight callers contend for two lane
 The separate host test launches the real binary and exercises HTTP admission,
 invalid file reload, redacted inspection, process termination and SDK/CLI reopen.
 
-Grapheme/WASM, its exact bundle retention and Linux parity are **not** verified by
-this native candidate and remain with the parallel adapter assignment/owner merge.
+The above native evidence is not combined acceptance. See
+[combined verification status](combined-verification.md) for new WASM/SQLite
+checks and the exact results that are still outstanding.
+
+
+## Run with retained Grapheme/WASM bundles
+
+For this loopback, single-owning-host slice, use a dedicated SQLite DB and a
+persistent bundle directory. The module policy is operator-controlled JSON read
+once on startup: each key is an approved `sha256:<hex>` WASM digest, and each
+value is a list of qualified capabilities that exact binary may execute. The
+YAML docket cannot grant capabilities. The default is deny; unknown module
+bytes cannot be activated or invoked. Approve only reviewed, pure modules.
+
+With the repository's example HTTP server running, publish the checked-in module:
+
+```sh
+fixtures=crates/dispositor-grapheme/fixtures
+cargo run --locked -p dispositord -- bundle-publish .scratch/bundles \
+  "$fixtures/normalize-a.gr" Normalize core echo "$fixtures/normalize-a.wasm"
+```
+
+Each publication outputs `entrypoint`, `artifact_digest` (the immutable bundle
+manifest, **not** the WASM hash), and `module_digest` (the WASM hash). For the
+checked-in A fixture, save this as `.scratch/modules.json`:
+
+```json
+{
+  "sha256:ede33e56364d7f4e21865a93a98bb38de275429aa7e8c761ba509f4e68ee8513": ["core.echo"]
+}
+```
+
+Copy `examples/native-http.yaml` to `.scratch/portable.yaml`; replace its
+`transform.entrypoint` with `Normalize` and its `transform.artifact_digest`
+with the exact manifest digest printed by publication. Then run:
+
+```sh
+DISPOSITOR_BUNDLE_DIR=.scratch/bundles DISPOSITOR_MODULE_POLICY=.scratch/modules.json \
+  cargo run --locked -p dispositord -- run .scratch/portable.yaml .scratch/portable.db
+```
+
+Publish B before switching the docket ref. Approve both A and B module digests
+in the startup policy before issuing work if you plan to switch between them
+without restarting. Keep the old module approval and bundle closure while
+queued A records can run or be replayed. The DB retains plan revisions and
+normalized delivery payloads; the bundle directory retains immutable artifacts
+and WASM bytes. Back up both plus the operator policy. Do not cross-wire this
+DB with `run-native-fixture`, delete live blobs, or run multiple owning hosts.
+There is no automatic plan or bundle garbage collection. After all consumers
+and publishers stop, an operator may remove orphan `invoke-*` staging dirs
+from the bundle root; do not remove `blobs/` or clean a running store.
+
+Activation verifies the referenced closure before changing desired state. On a
+rejected startup declaration the host may resume only one verifiable retained
+active plan; an absent file clears desired state while queued plans drain. A
+valid B declaration does not require re-registering A: record work resolves
+its exact plan and re-verifies the manifest, artifact, module bytes and host
+trust; there is no fallback to latest. Missing or corrupt retained revisions
+fail explicitly. Delivery jobs load the pinned destination and persisted output,
+not the transform. **Delivery is AT LEAST ONCE:** if the remote accepts and
+local completion is lost, the exact same key and payload can be sent again;
+remote deduplication is required to avoid a repeated side effect.
+
+The SDK runs verification and transform calls off the async scheduler under one
+bounded permit pool. The bridge bounds bundle and JSON bytes and Grapheme MIR
+steps/depth, but the pinned backend cannot enforce hard per-call WASM
+CPU/deadline, memory or output quotas. A blocking call cannot be force-preempted.
+This is a **trusted-module-only** deployment, not hostile code isolation; see
+[adapter limits](../crates/dispositor-grapheme/README.md).
