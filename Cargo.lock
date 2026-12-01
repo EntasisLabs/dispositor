@@ -1206,6 +1206,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dispositor-mllp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dispositor",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "dispositord"
 version = "0.1.0"
 dependencies = [
