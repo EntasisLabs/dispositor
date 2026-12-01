@@ -79,6 +79,8 @@ model!(Receiver {
     authentication: Option<Authentication>,
     rate_limiting: Option<RateLimit>,
     processing: Option<Processing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native: Option<crate::docket::native::Receiver>,
     // RabbitMQ example-only keys, not synonyms for modeled fields.
     connection_env: Option<String>,
     queue: Option<String>,
@@ -190,6 +192,8 @@ model!(Destination {
     // Dispositor-native fixture extension, not an upstream destination field.
     #[serde(skip_serializing_if = "Option::is_none")]
     authentication: Option<DestinationAuthentication>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native: Option<crate::docket::native::Target>,
     routing_key: Option<String>,
     persistent: Option<bool>,
 });

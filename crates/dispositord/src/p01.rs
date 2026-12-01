@@ -62,7 +62,7 @@ pub(super) async fn start(
     options: Options,
     input: &io::Result<String>,
     backend: Arc<GraphemeTransform>,
-) -> Result<Sdk, Box<dyn std::error::Error>> {
+) -> Result<(Sdk, Option<super::p10::Ingress>), Box<dyn std::error::Error>> {
     let proposed = input
         .as_ref()
         .map_err(|_| io::Error::other("receiver_package: could not read candidate"))
@@ -75,23 +75,38 @@ pub(super) async fn start(
             .map_err(|e| io::Error::other(e.to_string()))?
             .capabilities(backend.as_ref())?;
     }
-    let sdk = Sdk::open_with_transform(db, options, backend)?;
-    let outcome = match proposed {
-        Ok(candidate) => sdk
-            .activate_single_keryx_receiver(&candidate)
+    let proposed = match proposed {
+        Ok(candidate) => super::p10::prepare(candidate.plan(), None)
             .await
-            .map(|_| ())
-            .map_err(io::Error::other),
-        Err(error) => Err(error),
+            .map(|socket| (candidate, socket)),
+        Err(e) => Err(e),
     };
-    if let Err(rejected) = outcome {
-        let Ok(retained) = sdk.resume_single_keryx_receiver().await else {
-            return Err(rejected.into());
-        };
-        super::p03::verify_credentials(&retained)?;
-        eprintln!("startup candidate rejected: {rejected}; resumed verified active revision");
+    if !Path::new(db).try_exists()?
+        && let Err(e) = &proposed
+    {
+        return Err(io::Error::other(e.to_string()).into());
     }
-    Ok(sdk)
+    let sdk = Sdk::open_with_transform(db, options, backend)?;
+    sdk.install_native_egress(Arc::new(super::p10::Egress::default()))?;
+    let rejected = match proposed {
+        Ok((candidate, socket)) => match sdk.activate_single_keryx_receiver(&candidate).await {
+            Ok(_) => {
+                let ingress =
+                    super::p10::Ingress::start(sdk.clone(), candidate.plan().clone(), socket);
+                return Ok((sdk, ingress));
+            }
+            Err(e) => io::Error::other(e),
+        },
+        Err(e) => e,
+    };
+    let Ok(retained) = sdk.resume_single_keryx_receiver().await else {
+        return Err(rejected.into());
+    };
+    super::p03::verify_credentials(&retained)?;
+    let socket = super::p10::prepare(&retained, None).await?;
+    let ingress = super::p10::Ingress::start(sdk.clone(), retained, socket);
+    eprintln!("startup candidate rejected: {rejected}; resumed verified active revision");
+    Ok((sdk, ingress))
 }
 
 /// Same reviewed package/binding format, but a separate activation mode prevents
@@ -153,6 +168,7 @@ pub(super) async fn start_poller(
             .as_ref()
             .map_err(|e| io::Error::other(e.to_string()))?;
         for plan in candidate.plans() {
+            super::p10::verify(plan)?;
             Sdk::verify_source_credentials(plan)?;
             Sdk::verify_egress_credentials(plan)?;
             if dispositor::DurableTransform::verify_pinned_wasm(
@@ -169,6 +185,7 @@ pub(super) async fn start_poller(
         }
     }
     let sdk = Sdk::open_with_transform(db, options, backend)?;
+    sdk.install_native_egress(Arc::new(super::p10::Egress::default()))?;
     if input
         .as_ref()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)

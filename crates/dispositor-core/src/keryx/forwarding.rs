@@ -66,6 +66,7 @@ pub(super) fn lower(
         authentication,
         routing_key,
         persistent,
+        native,
     } = d;
     macro_rules! unsupported {
         ($($field:ident),*) => {$(if $field.is_some() {
@@ -87,7 +88,8 @@ pub(super) fn lower(
         host,
         port,
         routing_key,
-        persistent
+        persistent,
+        native
     );
     let url = url
         .as_deref()
@@ -113,34 +115,7 @@ pub(super) fn lower(
             return Err(invalid("headers", "duplicate case-insensitive header name"));
         }
     }
-    let retry = if let Some(RetryPolicy {
-        max_attempts,
-        backoff_strategy,
-        initial_delay_seconds,
-        max_delay_seconds,
-        backoff,
-    }) = retry_policy
-    {
-        if backoff.is_some() {
-            return Err(invalid(
-                "retry_policy.backoff",
-                "example-only field; use backoff_strategy",
-            ));
-        }
-        if backoff_strategy != "exponential" {
-            return Err(invalid(
-                "retry_policy.backoff_strategy",
-                "only Stasis exponential backoff is supported",
-            ));
-        }
-        Some(Retry {
-            max_attempts: *max_attempts,
-            initial_delay_seconds: *initial_delay_seconds,
-            max_delay_seconds: *max_delay_seconds,
-        })
-    } else {
-        None
-    };
+    let retry = lower_retry(retry_policy, &invalid)?;
     let authentication = if let Some(DestinationAuthentication {
         kind,
         credential_ref,
@@ -191,4 +166,120 @@ pub(super) fn lower(
         },
         policy,
     ))
+}
+
+fn lower_retry(
+    retry_policy: &Option<RetryPolicy>,
+    invalid: &impl Fn(&str, &str) -> SpecError,
+) -> Result<Option<Retry>, SpecError> {
+    let retry = if let Some(RetryPolicy {
+        max_attempts,
+        backoff_strategy,
+        initial_delay_seconds,
+        max_delay_seconds,
+        backoff,
+    }) = retry_policy
+    {
+        if backoff.is_some() {
+            return Err(invalid(
+                "retry_policy.backoff",
+                "example-only field; use backoff_strategy",
+            ));
+        }
+        if backoff_strategy != "exponential" {
+            return Err(invalid(
+                "retry_policy.backoff_strategy",
+                "only Stasis exponential backoff is supported",
+            ));
+        }
+        Some(Retry {
+            max_attempts: *max_attempts,
+            initial_delay_seconds: *initial_delay_seconds,
+            max_delay_seconds: *max_delay_seconds,
+        })
+    } else {
+        None
+    };
+    if let Some(policy) = &retry {
+        policy
+            .validate()
+            .map_err(|(field, reason)| invalid(field, reason))?;
+    }
+    Ok(retry)
+}
+
+pub(super) fn lower_native(
+    index: usize,
+    d: &Destination,
+) -> Result<crate::docket::native::Delivery, SpecError> {
+    let invalid = |field: &str, reason: &str| {
+        SpecError(format!(
+            "forwarding.destinations[{index}].{field}: {reason}"
+        ))
+    };
+    let Destination {
+        name,
+        kind,
+        url,
+        method,
+        headers,
+        bootstrap_servers,
+        connection_env,
+        exchange,
+        topic,
+        partition_key,
+        host,
+        port,
+        timeout_seconds,
+        retry_policy,
+        authentication,
+        routing_key,
+        persistent,
+        native,
+    } = d;
+    let target = native
+        .as_ref()
+        .filter(|t| t.kind() == kind)
+        .ok_or_else(|| invalid("type", "expected http or matching explicit native profile"))?;
+    if !target.valid() || !valid_id(name) {
+        return Err(invalid(
+            "native",
+            "invalid native target or identifier; only literal loopback is supported",
+        ));
+    }
+    macro_rules! absent {
+        ($($field:ident),*) => {$(if $field.is_some() {
+            return Err(invalid(stringify!($field), "not supported by native forwarding"));
+        })*};
+    }
+    absent!(
+        url,
+        method,
+        headers,
+        bootstrap_servers,
+        connection_env,
+        exchange,
+        topic,
+        partition_key,
+        host,
+        port,
+        authentication,
+        routing_key,
+        persistent
+    );
+    let timeout_seconds = match *timeout_seconds {
+        30 => 5, // Imported declaration default; native attempts have shorter budgets.
+        n @ 1..=5 => n,
+        _ => {
+            return Err(invalid(
+                "timeout_seconds",
+                "expected 1..=5 seconds for a native attempt",
+            ));
+        }
+    };
+    Ok(crate::docket::native::Delivery {
+        target: target.clone(),
+        timeout_seconds,
+        retry: lower_retry(retry_policy, &invalid)?,
+    })
 }

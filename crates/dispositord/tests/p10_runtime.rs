@@ -1,0 +1,576 @@
+//! Real child daemons, compiled packages, WASI transforms and SQLite ledgers.
+use dispositor::{Options, Sdk};
+use dispositor_grpc::{AttemptClient, DeliveryOutcome};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{Instant, sleep, timeout},
+};
+
+const MESSAGE: &str = "MSH|^~\\&|SEND|LAB|RECV|LAB|20260101000000||ADT^A01|original|P|2.5\rPID|1\r";
+const DOCKET: &str = "name: sample\nversion: 1.0.0\ntype: receiver\nplugin_location: inert.dll\n";
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    binding: Value,
+}
+impl Fixture {
+    fn new() -> Self {
+        let mut f = Self {
+            dir: tempfile::tempdir().unwrap(),
+            binding: Value::Null,
+        };
+        let payload =
+            json!({"data":{"hl7":MESSAGE,"synthetic":true},"meta":{},"error":null}).to_string();
+        let escaped = payload
+            .bytes()
+            .map(|b| format!("\\{b:02x}"))
+            .collect::<String>();
+        let wasm = wat::parse_str(format!(r#"(module
+            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 32) "{escaped}")
+            (func (export "_start")
+                (i32.store (i32.const 0) (i32.const 32))
+                (i32.store (i32.const 4) (i32.const {}))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#, payload.len())).unwrap();
+        let p = f.dir.path();
+        fs::write(p.join("fixture.wasm"), wasm).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dispositor-grapheme/fixtures/normalize-a.gr");
+        let published = f
+            .cli()
+            .arg("bundle-publish")
+            .arg(p.join("bundles"))
+            .arg(source)
+            .args(["Normalize", "core", "echo"])
+            .arg(p.join("fixture.wasm"))
+            .output()
+            .unwrap();
+        assert!(
+            published.status.success(),
+            "{}",
+            String::from_utf8_lossy(&published.stderr)
+        );
+        let reference: Value = serde_json::from_slice(&published.stdout).unwrap();
+        fs::write(
+            p.join("policy.json"),
+            json!({reference["module_digest"].as_str().unwrap():["core.echo"]}).to_string(),
+        )
+        .unwrap();
+        f.binding = json!({"version":1,"tenant":"fixture","entrypoint":"Normalize","bundle_digest":reference["artifact_digest"]});
+        f
+    }
+    fn cli(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dispositord"));
+        cmd.env("DISPOSITOR_BUNDLE_DIR", self.dir.path().join("bundles"))
+            .env(
+                "DISPOSITOR_MODULE_POLICY",
+                self.dir.path().join("policy.json"),
+            );
+        cmd
+    }
+    fn write(&self, ingress: &str, destinations: &str) {
+        let text =
+            format!("{DOCKET}receiver: {ingress}\nforwarding:\n  destinations:\n{destinations}");
+        let path = self.dir.path();
+        fs::write(
+            path.join("next"),
+            json!({"docket_yaml":text,"binding":self.binding}).to_string(),
+        )
+        .unwrap();
+        fs::rename(path.join("next"), path.join("receiver.json")).unwrap();
+    }
+    fn run(&self) -> Command {
+        let mut cmd = self.cli();
+        cmd.arg("run-keryx")
+            .arg(self.dir.path().join("receiver.json"))
+            .arg(self.dir.path().join("db"))
+            .args(["127.0.0.1:0", "1"]);
+        cmd
+    }
+    async fn start(&self, mut cmd: Command) -> (Host, String) {
+        let log = self.dir.path().join("host.log");
+        let mut host = Host(
+            cmd.stdout(Stdio::null())
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = fs::read_to_string(&log).unwrap();
+            if let Some(addr) = text
+                .lines()
+                .find_map(|s| s.strip_prefix("dispositord fixture listening on "))
+            {
+                return (host, format!("http://{addr}"));
+            }
+            assert!(
+                host.0.try_wait().unwrap().is_none() && Instant::now() < until,
+                "{text}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    fn sdk(&self) -> Sdk {
+        Sdk::open(
+            self.dir.path().join("db").to_str().unwrap(),
+            Options::default(),
+        )
+        .unwrap()
+    }
+}
+struct Host(Child);
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl Host {
+    async fn graceful(&mut self) {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+fn free() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+fn receiver(kind: &str, profile: &str, address: SocketAddr, extra: &str) -> String {
+    format!("{{type: {kind}, native: {{profile: {profile}, listen: '{address}'{extra}}}}}")
+}
+fn target(name: &str, kind: &str, profile: &str, address: SocketAddr) -> String {
+    format!(
+        "    - name: {name}\n      type: {kind}\n      native: {{profile: {profile}, address: '{address}'}}\n      timeout_seconds: 1\n      retry_policy: {{max_attempts: 3, initial_delay_seconds: 2, max_delay_seconds: 2, backoff_strategy: exponential}}\n"
+    )
+}
+async fn eventual<T>(mut get: impl AsyncFnMut() -> Option<T>) -> T {
+    timeout(Duration::from_secs(12), async {
+        loop {
+            if let Some(result) = get().await {
+                return result;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("condition did not converge")
+}
+fn frame(text: &str) -> Vec<u8> {
+    [b"\x0b", text.as_bytes(), b"\x1c\r"].concat()
+}
+async fn read_frame(stream: &mut TcpStream) -> Option<String> {
+    let mut bytes = Vec::new();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let b = stream.read_u8().await.ok()?;
+            if b == 0x1c {
+                return String::from_utf8(bytes).ok();
+            }
+            bytes.push(b);
+            assert!(bytes.len() < 65536);
+        }
+    })
+    .await
+    .unwrap_or(None)
+}
+
+#[tokio::test]
+async fn loopback_native_reload_restart_and_ambiguity() {
+    let fixture = Fixture::new();
+    let down = Fixture::new();
+    let downstream = free();
+    let grpc = receiver("grpc", "grpc", downstream, "");
+    down.write(
+        &grpc,
+        "    - {name: unserved, type: http, url: 'http://127.0.0.1:1/'}\n",
+    );
+    let (_down_host, _) = down.start(down.run()).await;
+    let rx = free();
+    let ingress = receiver(
+        "tcp",
+        "mllp",
+        rx,
+        ", peer_ip: 127.0.0.1, peer_id: fixture-peer",
+    );
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let destinations =
+        target("mllp", "tcp", "mllp", sink_addr) + &target("rpc", "grpc", "grpc", downstream);
+    fixture.write(&ingress, &destinations);
+    let (host, http) = fixture.start(fixture.run()).await;
+    let bypass = reqwest::Client::new()
+        .post(format!("{http}/webhooks/fixture/sample"))
+        .header("Idempotency-Key", "bypass")
+        .json(&json!({"id":"bypass"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bypass.status(), 404);
+
+    let mut socket = TcpStream::connect(rx).await.unwrap();
+    socket.write_all(&frame(MESSAGE)).await.unwrap();
+    assert!(
+        read_frame(&mut socket)
+            .await
+            .unwrap()
+            .contains("MSA|AA|original")
+    );
+    let sdk = fixture.sdk();
+    let initial = sdk.inspect().await.unwrap();
+    let revision = initial.active[0].2.clone();
+    assert_eq!(
+        initial
+            .jobs
+            .iter()
+            .filter(|j| j.kind.as_deref() == Some("record"))
+            .count(),
+        1
+    );
+    let (mut first, _) = timeout(Duration::from_secs(5), sink.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = read_frame(&mut first).await.unwrap();
+    let control = sent.split('|').nth(9).unwrap();
+    assert_eq!(control.len(), 64);
+    assert_ne!(control, "original");
+    drop(first); // peer got the message, but no ACK reached the daemon
+    eventual(async || {
+        sdk.inspect().await.unwrap().jobs.into_iter().find(|j| {
+            j.destination.as_deref() == Some("mllp")
+                && j.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("unknown outcome"))
+        })
+    })
+    .await;
+
+    // New endpoint/profile must not rewrite an already queued retry.
+    fixture.write(
+        &receiver("grpc", "grpc", rx, ""),
+        &target("mllp", "tcp", "mllp", free()),
+    );
+    eventual(async || (sdk.inspect().await.unwrap().active[0].2 != revision).then_some(())).await;
+    // The old TCP connection can no longer produce a positive admission ACK.
+    if socket
+        .write_all(&frame(&MESSAGE.replace("original", "stale")))
+        .await
+        .is_ok()
+    {
+        assert!(
+            !read_frame(&mut socket)
+                .await
+                .is_some_and(|s| s.contains("MSA|AA|"))
+        );
+    }
+    drop(socket);
+    drop(host); // hard restart, while durable retry refers to the old revision
+    fixture.write(&ingress, &target("mllp", "tcp", "mllp", free()));
+    let (mut restarted, _) = fixture.start(fixture.run()).await;
+    let mut replay = TcpStream::connect(rx).await.unwrap();
+    replay.write_all(&frame(MESSAGE)).await.unwrap();
+    assert!(
+        read_frame(&mut replay)
+            .await
+            .unwrap()
+            .contains("MSA|AA|original")
+    );
+    assert_eq!(
+        sdk.inspect()
+            .await
+            .unwrap()
+            .jobs
+            .iter()
+            .filter(|j| j.kind.as_deref() == Some("record"))
+            .count(),
+        1
+    );
+    let (mut second, _) = timeout(Duration::from_secs(8), sink.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut second).await.as_deref(),
+        Some(sent.as_str())
+    );
+    second
+        .write_all(&frame(
+            &MESSAGE
+                .replace("original", "ack")
+                .replace("ADT^A01", "ACK")
+                .replace("PID|1", &format!("MSA|AA|{control}")),
+        ))
+        .await
+        .unwrap();
+    let delivered = eventual(async || {
+        sdk.inspect()
+            .await
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.destination.as_deref() == Some("mllp") && j.state == "Succeeded")
+    })
+    .await;
+    assert_eq!(delivered.revision.as_deref(), Some(revision.as_str()));
+    assert_eq!(delivered.completed_attempts, 2);
+    let rpc = eventual(async || {
+        sdk.inspect()
+            .await
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.destination.as_deref() == Some("rpc") && j.state == "Succeeded")
+    })
+    .await;
+    let peer = down.sdk();
+    let admitted = peer.inspect().await.unwrap();
+    assert_eq!(
+        admitted
+            .jobs
+            .iter()
+            .filter(|j| j.kind.as_deref() == Some("record"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        AttemptClient::new(downstream)
+            .unwrap()
+            .send(
+                &rpc.id,
+                &rpc.id,
+                &json!({"hl7":MESSAGE,"synthetic":true}),
+                Instant::now() + Duration::from_secs(3)
+            )
+            .await,
+        DeliveryOutcome::Confirmed
+    );
+    assert_eq!(
+        peer.inspect()
+            .await
+            .unwrap()
+            .jobs
+            .iter()
+            .filter(|j| j.kind.as_deref() == Some("record"))
+            .count(),
+        1
+    );
+    restarted.graceful().await;
+    assert!(TcpStream::connect(rx).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable broker from examples/transports/rabbitmq/run.sh"]
+async fn rabbitmq_daemon_grant_and_durable_replay() {
+    use lapin::{Connection, ConnectionProperties, options::*, types::FieldTable};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let port = std::env::var("P10_RABBITMQ_PORT").unwrap();
+    let address = format!("127.0.0.1:{port}");
+    let uri = format!("amqp://p10fixture:p10synthetic@{address}/%2f");
+    let conn = Connection::connect(&uri, ConnectionProperties::default())
+        .await
+        .unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    for queue in ["p10.runtime.in", "p10.runtime.out"] {
+        ch.queue_declare(
+            queue.into(),
+            QueueDeclareOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let fixture = Fixture::new();
+    let config = format!("{{address: '{address}', vhost: '/', credential_ref: fixture}} ");
+    let ingress = format!(
+        "{{type: rabbitmq, native: {{profile: rabbitmq, broker: {config}, queue: p10.runtime.in, namespace: test, prefetch: 1}}}}"
+    );
+    fixture.write(&ingress, &format!("    - name: sink\n      type: rabbitmq\n      native: {{profile: rabbitmq, broker: {config}, exchange: '', routing_key: p10.runtime.out}}\n    - name: unroutable\n      type: rabbitmq\n      native: {{profile: rabbitmq, broker: {config}, exchange: '', routing_key: p10.runtime.absent}}\n"));
+    let missing = fixture.run().output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("scoped credential grant"));
+    assert!(!fixture.dir.path().join("db").exists());
+    let file = fixture.dir.path().join("credentials");
+    fs::write(
+        &file,
+        r#"{"username":"p10fixture","password":"p10synthetic"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let command = || {
+        let mut cmd = fixture.run();
+        for (direction, resource) in [
+            ("in", &["p10.runtime.in", "test"][..]),
+            ("out", &["sink", "", "p10.runtime.out"][..]),
+            ("out", &["unroutable", "", "p10.runtime.absent"][..]),
+        ] {
+            let digest = Sha256::digest(
+                serde_json::to_vec(&(
+                    direction, "fixture", "sample", resource, &address, "/", "fixture",
+                ))
+                .unwrap(),
+            );
+            cmd.env(format!("DISPOSITOR_AMQP_FILE_{digest:X}"), &file);
+        }
+        cmd
+    };
+    let (mut host, _) = fixture.start(command()).await;
+    let db = rusqlite::Connection::open(fixture.dir.path().join("db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_admission BEFORE INSERT ON runtime_job BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;").unwrap();
+    let limit = Duration::from_secs(3);
+    let broker = dispositor_rabbitmq::Broker::new(uri, limit, limit).unwrap();
+    let publisher =
+        dispositor_rabbitmq::Publisher::new(broker, "".into(), "p10.runtime.in".into()).unwrap();
+    let publish = || publisher.publish("event-one", br#"{"synthetic":true}"#);
+    assert_eq!(publish().await.outcome, DeliveryOutcome::Confirmed);
+    // Observe the failed intake session before releasing the fault. If it ACKed
+    // without a durable write, nothing would redeliver and the test would time out.
+    eventual(async || {
+        fs::read_to_string(fixture.dir.path().join("host.log"))
+            .unwrap()
+            .contains("session ended")
+            .then_some(())
+    })
+    .await;
+    assert!(fixture.sdk().inspect().await.unwrap().jobs.is_empty());
+    db.execute_batch("DROP TRIGGER fail_admission").unwrap();
+    let sdk = fixture.sdk();
+    let delivered = eventual(async || {
+        sdk.inspect()
+            .await
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.destination.as_deref() == Some("sink") && j.state == "Succeeded")
+    })
+    .await;
+    let rejected = eventual(async || {
+        sdk.inspect()
+            .await
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.destination.as_deref() == Some("unroutable") && j.state == "DeadLetter")
+    })
+    .await;
+    assert_eq!(rejected.completed_attempts, 1);
+    assert_eq!(
+        rejected.error.as_deref(),
+        Some("delivery permanent rejection")
+    );
+    let received = ch
+        .basic_get("p10.runtime.out".into(), BasicGetOptions { no_ack: true })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        received
+            .delivery
+            .properties
+            .message_id()
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        delivered.id
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&received.delivery.data).unwrap(),
+        json!({"hl7":MESSAGE,"synthetic":true})
+    );
+    host.graceful().await;
+    assert!(
+        ch.basic_get("p10.runtime.in".into(), BasicGetOptions::default())
+            .await
+            .unwrap()
+            .is_none(),
+        "committed intake was not ACKed"
+    );
+    assert_eq!(publish().await.outcome, DeliveryOutcome::Confirmed);
+    let (mut host, _) = fixture.start(command()).await;
+    eventual(async || {
+        let status = ch
+            .queue_declare(
+                "p10.runtime.in".into(),
+                QueueDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .unwrap();
+        (status.consumer_count() == 1 && status.message_count() == 0).then_some(())
+    })
+    .await;
+    host.graceful().await;
+    assert!(
+        ch.basic_get("p10.runtime.in".into(), BasicGetOptions::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(sdk.inspect().await.unwrap().jobs.len(), 3);
+    assert!(
+        ch.basic_get("p10.runtime.out".into(), BasicGetOptions::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn unsafe_native_configuration_does_not_create_ledger() {
+    let f = Fixture::new();
+    let dest =
+        "    - {name: sink, type: grpc, native: {profile: grpc, address: '127.0.0.1:7991'}}\n";
+    for ingress in [
+        "{type: grpc, native: {profile: grpc, listen: '0.0.0.0:7992'}}",
+        "{type: grpc, native: {profile: grpc, listen: '127.0.0.1:7992', tls: false}}",
+        "{type: http, native: {profile: grpc, listen: '127.0.0.1:7992'}}",
+        "{type: grpc}",
+    ] {
+        f.write(ingress, dest);
+        assert!(!f.run().output().unwrap().status.success(), "{ingress}");
+        assert!(!f.dir.path().join("db").exists());
+    }
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    f.write(
+        &receiver("grpc", "grpc", held.local_addr().unwrap(), ""),
+        dest,
+    );
+    let output = f.run().output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("receiver.native.listen: could not bind")
+    );
+    assert!(!f.dir.path().join("db").exists());
+}

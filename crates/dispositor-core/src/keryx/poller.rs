@@ -226,22 +226,29 @@ pub(super) fn lower_job(
     let LoweredForwarding {
         destinations,
         policies,
+        native_destinations,
     } = lower_forwarding(forwarding)?;
     let (binding, transform) = lower_binding(binding)?;
-    docket::compile(docket::Docket {
-        version: 1,
-        tenant: binding.tenant.clone(),
-        integration,
-        transform,
-        poll: Some(HttpPoll {
-            url: address,
-            schedule,
-            max_pages,
-            max_records_per_page: MAX_RECORDS,
-        }),
-        webhook: false,
-        destinations,
-    })
+    docket::compile_transports(
+        docket::Docket {
+            version: 1,
+            tenant: binding.tenant.clone(),
+            integration,
+            transform,
+            poll: Some(HttpPoll {
+                url: address,
+                schedule,
+                max_pages,
+                max_records_per_page: MAX_RECORDS,
+            }),
+            webhook: false,
+            destinations,
+        },
+        docket::native::Transports {
+            receiver: None,
+            destinations: native_destinations,
+        },
+    )
     .and_then(|p| {
         p.with_http_source(HttpSourcePolicy {
             timeout_seconds,

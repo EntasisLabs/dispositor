@@ -133,6 +133,9 @@ fn forwarding(f: &Forwarding, path: &str) -> Result<(), SpecError> {
             "duplicate destination name ignoring case",
         )?;
         super::forwarding::check_credential_fields(d, &path)?;
+        if d.native.is_some() {
+            super::forwarding::lower_native(i, d)?;
+        }
         port(d.port, &format!("{path}.port"))?;
         require(
             d.timeout_seconds > 0,
@@ -187,6 +190,26 @@ pub(super) fn validate(d: &Docket) -> Result<Overrides<'_>, SpecError> {
     if let Some(r) = &d.receiver {
         text(&r.kind, "receiver.type")?;
         port(r.port, "receiver.port")?;
+        if let Some(profile) = &r.native {
+            require(
+                profile.kind() == r.kind && profile.valid(),
+                "receiver.native",
+                "expected matching, valid literal-loopback native profile",
+            )?;
+            require(
+                r.endpoint.is_none()
+                    && r.port.is_none()
+                    && r.authentication.is_none()
+                    && r.processing.is_none()
+                    && r.rate_limiting.is_none()
+                    && r.queue_or_topic.is_none()
+                    && r.connection_env.is_none()
+                    && r.queue.is_none()
+                    && r.consumer.is_none(),
+                "receiver.native",
+                "legacy receiver fields cannot be combined with a native profile",
+            )?;
+        }
         optional(&r.authentication, "receiver.authentication", authentication)?;
         if let Some(p) = &r.processing {
             text(&p.mode, "receiver.processing.mode")?;

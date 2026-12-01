@@ -35,3 +35,4 @@ case "$port" in
 esac
 export CARGO_TARGET_DIR=/tmp/dispositor-p10-cargo-target CARGO_BUILD_JOBS=2
 cargo test --locked -p dispositor-rabbitmq --test real_broker -- --ignored --test-threads=1
+cargo test --locked -p dispositord --test p10_runtime -- rabbitmq_daemon_grant_and_durable_replay --ignored --test-threads=1

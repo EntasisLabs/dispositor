@@ -61,9 +61,14 @@ impl ReceiverCandidate {
         ReceiverCapabilities {
             declaration_revision: self.declaration_revision.clone(),
             plan_revision: self.plan.revision().0.clone(),
-            ingress: "http_json_webhook",
+            ingress: self
+                .plan
+                .native_receiver()
+                .map_or("http_json_webhook", |r| r.kind()),
             acknowledgment: "stasis_durable_admission",
-            delivery: if self.plan.has_http_forwarding() {
+            delivery: if !self.plan.native_destinations().is_empty() {
+                "revision_pinned_transport_dispatch"
+            } else if self.plan.has_http_forwarding() {
                 "loopback_http_forwarding"
             } else {
                 "loopback_http_post"

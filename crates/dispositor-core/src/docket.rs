@@ -2,6 +2,7 @@
 pub mod http_forwarding;
 pub mod http_receiver;
 pub mod http_source;
+pub mod native;
 
 use crate::{PlanRevision, ResolvedTransform, keryx::MatrixPair};
 use http_forwarding::HttpForwarding;
@@ -66,6 +67,7 @@ pub struct IntegrationPlan {
     http_source: Option<HttpSourcePolicy>,
     matrix_pair: Option<MatrixPair>,
     http_forwarding: BTreeMap<String, HttpForwarding>,
+    native: native::Transports,
 }
 impl IntegrationPlan {
     pub fn docket(&self) -> &Docket {
@@ -92,10 +94,20 @@ impl IntegrationPlan {
     pub fn has_http_forwarding(&self) -> bool {
         !self.http_forwarding.is_empty()
     }
+    pub fn native_receiver(&self) -> Option<&native::Receiver> {
+        self.native.receiver.as_ref()
+    }
+    pub fn native_destinations(&self) -> &BTreeMap<String, native::Delivery> {
+        &self.native.destinations
+    }
+    pub fn destination_count(&self) -> usize {
+        self.docket.destinations.len() + self.native.destinations.len()
+    }
     fn canonical(&self) -> serde_json::Result<String> {
         if self.http_receiver.is_none()
             && self.http_forwarding.is_empty()
             && self.http_source.is_none()
+            && self.native.is_empty()
         {
             serde_json::to_string(&self.docket)
         } else {
@@ -105,6 +117,7 @@ impl IntegrationPlan {
                 http_source: Cow::Borrowed(&self.http_source),
                 matrix_pair: Cow::Borrowed(&self.matrix_pair),
                 http_forwarding: Cow::Borrowed(&self.http_forwarding),
+                native: Cow::Borrowed(&self.native),
             })
         }
     }
@@ -149,6 +162,9 @@ impl IntegrationPlan {
     }
     pub(crate) fn with_http_receiver(mut self, policy: HttpReceiverPolicy) -> Result<Self, String> {
         policy.validate()?;
+        if self.native_receiver().is_some() {
+            return Err("native receiver cannot use HTTP receiver policy".into());
+        }
         self.http_receiver = Some(policy);
         self.validate_compiled_shape()?;
         self.rehash()?;
@@ -174,6 +190,8 @@ struct CompiledPlan<'a, D, P> {
     http_source: Cow<'a, Option<HttpSourcePolicy>>,
     #[serde(default, skip_serializing_if = "pair_absent")]
     matrix_pair: Cow<'a, Option<MatrixPair>>,
+    #[serde(default, skip_serializing_if = "native::Transports::is_empty")]
+    native: Cow<'a, native::Transports>,
 }
 fn pair_absent(pair: &Option<MatrixPair>) -> bool {
     pair.is_none()
@@ -189,7 +207,7 @@ pub fn decode_retained(json: &str) -> Result<IntegrationPlan, String> {
     }
     let wrapper: CompiledPlan<'_, Docket, HttpReceiverPolicy> =
         serde_json::from_str(json).map_err(|_| "corrupt plan revision")?;
-    let mut plan = compile(wrapper.docket)?;
+    let mut plan = compile_transports(wrapper.docket, wrapper.native.into_owned())?;
     if let Some(policy) = wrapper.http_source.into_owned() {
         plan = plan.with_http_source(policy)?;
     }
@@ -215,6 +233,13 @@ pub(crate) fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
 }
 pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
+    compile_transports(docket, Default::default())
+}
+
+pub(crate) fn compile_transports(
+    docket: Docket,
+    native: native::Transports,
+) -> Result<IntegrationPlan, String> {
     fn url(s: &str) -> bool {
         url::Url::parse(s).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https")
@@ -249,13 +274,25 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
             return Err("invalid UTC cron schedule".into());
         }
     }
+    if native
+        .receiver
+        .as_ref()
+        .is_some_and(|r| !docket.webhook || docket.poll.is_some() || !r.valid())
+    {
+        return Err("invalid retained native receiver".into());
+    }
     let mut ids = HashSet::new();
-    if docket.destinations.is_empty() || docket.destinations.len() > 16 {
+    if !(1..=16).contains(&(docket.destinations.len() + native.destinations.len())) {
         return Err("destination count must be 1..16".into());
     }
     for d in &docket.destinations {
         if !valid_id(&d.id) || !ids.insert(&d.id) || !url(&d.url) {
             return Err("invalid or duplicate destination".into());
+        }
+    }
+    for (id, delivery) in &native.destinations {
+        if !valid_id(id) || !ids.insert(id) || !delivery.valid() {
+            return Err("invalid or duplicate native destination".into());
         }
     }
     let mut plan = IntegrationPlan {
@@ -265,6 +302,7 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
         http_source: None,
         matrix_pair: None,
         http_forwarding: BTreeMap::new(),
+        native,
     };
     plan.rehash()?;
     Ok(plan)

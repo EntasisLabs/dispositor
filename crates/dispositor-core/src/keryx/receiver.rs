@@ -82,9 +82,23 @@ pub fn lower_receiver(
         connection_env,
         queue,
         consumer,
+        native,
     } = declaration.as_ref();
-    if kind != "http" {
-        return Err(invalid("receiver.type", "expected http"));
+    if kind != "http" && !native.as_ref().is_some_and(|r| r.kind() == kind) {
+        return Err(invalid(
+            "receiver.type",
+            "expected http or matching explicit native profile",
+        ));
+    }
+    if let Some(profile) = native {
+        if profile.kind() != kind || !profile.valid() {
+            return Err(invalid(
+                "receiver.native",
+                "invalid profile; only literal loopback is supported",
+            ));
+        }
+        absent!(endpoint => "receiver.endpoint", authentication => "receiver.authentication",
+            rate_limiting => "receiver.rate_limiting", processing => "receiver.processing");
     }
     absent!(queue_or_topic => "receiver.queue_or_topic", port => "receiver.port",
         connection_env => "receiver.connection_env",
@@ -93,25 +107,32 @@ pub fn lower_receiver(
     let LoweredForwarding {
         destinations,
         policies,
+        native_destinations,
     } = lower_forwarding(&job.forwarding)?;
     let (binding, transform) = lower_binding(binding)?;
     let route = format!("/webhooks/{}/{name}", binding.tenant);
-    if endpoint.as_deref() != Some(route.as_str()) {
+    if native.is_none() && endpoint.as_deref() != Some(route.as_str()) {
         return Err(invalid(
             "receiver.endpoint",
             "must equal /webhooks/{binding.tenant}/{name}",
         ));
     }
 
-    let lowered = docket::compile(docket::Docket {
-        version: 1,
-        tenant: binding.tenant.clone(),
-        integration: name.clone(),
-        transform,
-        poll: None,
-        webhook: true,
-        destinations,
-    })
+    let lowered = docket::compile_transports(
+        docket::Docket {
+            version: 1,
+            tenant: binding.tenant.clone(),
+            integration: name.clone(),
+            transform,
+            poll: None,
+            webhook: true,
+            destinations,
+        },
+        docket::native::Transports {
+            receiver: native.clone(),
+            destinations: native_destinations,
+        },
+    )
     .map_err(|_| invalid("receiver", "invalid lowered M1 plan"))?
     .with_http_forwarding(policies)
     .map_err(SpecError)?;
@@ -196,6 +217,7 @@ pub fn lower_receiver(
 
 pub(super) struct LoweredForwarding {
     pub destinations: Vec<docket::HttpDestination>,
+    pub native_destinations: BTreeMap<String, docket::native::Delivery>,
     pub policies: BTreeMap<String, crate::docket::http_forwarding::HttpForwarding>,
 }
 
@@ -209,7 +231,15 @@ pub(super) fn lower_forwarding(forwarding: &Forwarding) -> Result<LoweredForward
     }
     let mut lowered_destinations = Vec::with_capacity(destinations.len());
     let mut forwarding = BTreeMap::new();
+    let mut native_destinations = BTreeMap::new();
     for (index, destination) in destinations.iter().enumerate() {
+        if destination.kind != "http" {
+            native_destinations.insert(
+                destination.name.clone(),
+                super::forwarding::lower_native(index, destination)?,
+            );
+            continue;
+        }
         let (destination, policy) = super::forwarding::lower(index, destination)?;
         if policy != Default::default() {
             forwarding.insert(destination.id.clone(), policy);
@@ -220,6 +250,7 @@ pub(super) fn lower_forwarding(forwarding: &Forwarding) -> Result<LoweredForward
     Ok(LoweredForwarding {
         destinations: lowered_destinations,
         policies: forwarding,
+        native_destinations,
     })
 }
 
@@ -289,7 +320,7 @@ pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
 
 pub(super) fn validate_forwarding(plan: &IntegrationPlan) -> Result<(), SpecError> {
     let d = plan.docket();
-    if !(1..=16).contains(&d.destinations.len()) {
+    if !(1..=16).contains(&plan.destination_count()) {
         return Err(invalid(
             "forwarding.destinations",
             "expected 1..=16 destinations",

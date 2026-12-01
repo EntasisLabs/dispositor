@@ -1669,16 +1669,24 @@ dependencies = [
 name = "dispositord"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum 0.8.9",
  "dispositor",
  "dispositor-grapheme",
+ "dispositor-grpc",
+ "dispositor-mllp",
+ "dispositor-rabbitmq",
+ "lapin",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "tempfile",
  "tokio",
+ "url",
+ "wat",
 ]
 
 [[package]]

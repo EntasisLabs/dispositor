@@ -139,16 +139,30 @@ impl Consumer {
     /// the dedicated session is dropped and cannot be reused. The broker can
     /// redeliver; a durable write may already have committed in that case.
     pub async fn next(&mut self) -> Result<IngressReceipt, IngressError> {
-        let delivery = self
-            .session
-            .as_mut()
-            .ok_or(IngressError::Closed)?
-            .stream
-            .next()
-            .await;
+        self.next_until(std::future::pending())
+            .await
+            .expect("pending shutdown")
+    }
+
+    /// Stop waiting for a delivery on shutdown, but finish an admission and its
+    /// settlement once this session owns the delivery.
+    pub async fn next_until(
+        &mut self,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Option<Result<IngressReceipt, IngressError>> {
+        let Some(session) = self.session.as_mut() else {
+            return Some(Err(IngressError::Closed));
+        };
+        let delivery = tokio::select! {
+            biased;
+            () = stop => return None,
+            delivery = session.stream.next() => delivery,
+        };
         // Hold the session locally until settlement completes. Cancellation must
         // not leave an unacknowledged delivery hidden on a reusable channel.
-        let session = self.session.take().ok_or(IngressError::Closed)?;
+        let Some(session) = self.session.take() else {
+            return Some(Err(IngressError::Closed));
+        };
         let result = match delivery {
             Some(Ok(delivery)) => self.admit(delivery).await,
             _ => Err(IngressError::Disconnected),
@@ -158,7 +172,7 @@ impl Consumer {
         } else {
             close(session.connection, self.io_timeout).await;
         }
-        result
+        Some(result)
     }
 
     /// Stop consuming and release any buffered, unacknowledged deliveries.

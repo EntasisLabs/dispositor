@@ -4,6 +4,8 @@ pub use dispositor_core::docket::{IntegrationPlan, compile_yaml};
 mod execution;
 mod forwarding;
 mod matrix;
+mod native;
+pub use native::{NativeAttempt, NativeEgress};
 mod pagination;
 mod receiver;
 mod sdk;

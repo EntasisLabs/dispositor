@@ -227,6 +227,21 @@ impl Default for OutboundLimits {
     }
 }
 
+/// Replace the transform-provided MSH-10 with the durable wire identity.
+/// Reject messages outside this adapter's minimal HL7 profile before rewriting.
+pub fn with_delivery_control(hl7: &str, stable_id: &str) -> Option<String> {
+    let control = message_control(hl7)?;
+    if !token(stable_id) {
+        return None;
+    }
+    // MSH-10 is field index 9 (MSH-1 is the delimiter itself). The parsed
+    // control is a subslice of the original frame, not an arbitrary match.
+    let offset = control.as_ptr() as usize - hl7.as_ptr() as usize;
+    let mut wired = hl7.to_owned();
+    wired.replace_range(offset..offset + control.len(), stable_id);
+    Some(wired)
+}
+
 /// Open one TCP connection, send one message and read one correlated ACK. The
 /// caller owns the stable identity and must set MSH-10 to that same token. No
 /// retry is made. Once a write is attempted, missing or invalid evidence is

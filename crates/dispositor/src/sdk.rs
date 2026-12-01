@@ -212,6 +212,7 @@ impl Sdk {
         let engine = Arc::new(Engine {
             rt: rt.clone(),
             transforms: RwLock::new(HashMap::new()),
+            native_egress: Default::default(),
             backend,
             blocking: Arc::new(Semaphore::new(concurrency)),
             client,
@@ -227,6 +228,30 @@ impl Sdk {
             lanes: Arc::new(Semaphore::new(concurrency)),
         })
     }
+    /// Install one trusted host transport implementation before activation/workers.
+    pub fn install_native_egress(&self, transport: Arc<dyn crate::NativeEgress>) -> Result<()> {
+        self.engine
+            .native_egress
+            .set(transport)
+            .map_err(|_| error("native egress already installed"))
+    }
+
+    fn verify_native_egress(&self, plan: &IntegrationPlan) -> Result<()> {
+        for (destination, delivery) in plan.native_destinations() {
+            if !self
+                .engine
+                .native_egress
+                .get()
+                .is_some_and(|port| port.authorized(plan, destination, delivery))
+            {
+                return Err(error(
+                    "native forwarding requires an approved host transport/grant",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn register_transform(
         &self,
         reference: ResolvedTransform,
@@ -355,6 +380,7 @@ impl Sdk {
         self.validate_schedule(plan)?;
         Self::verify_source_credentials(plan)?;
         Self::verify_egress_credentials(plan)?;
+        self.verify_native_egress(plan)?;
         self.verify_receiver_transform(plan.docket().transform.resolved())
             .await?;
         Ok(())
@@ -367,6 +393,7 @@ impl Sdk {
     ) -> Result<ReceiverCapabilities> {
         let _guard = self.intake.lock().await;
         Self::verify_egress_credentials(candidate.plan())?;
+        self.verify_native_egress(candidate.plan())?;
         let modules = self
             .verify_receiver_transform(candidate.plan().docket().transform.resolved())
             .await?;
@@ -446,6 +473,7 @@ impl Sdk {
         if keryx {
             crate::contracts::keryx::validate_receiver_plan(&plan)
                 .map_err(|e| error(e.to_string()))?;
+            self.verify_native_egress(&plan)?;
             self.verify_receiver_transform(plan.docket().transform.resolved())
                 .await?;
         } else {
@@ -458,9 +486,11 @@ impl Sdk {
         if plan.http_receiver().is_some()
             || plan.has_http_forwarding()
             || plan.http_source().is_some()
+            || plan.native_receiver().is_some()
+            || !plan.native_destinations().is_empty()
         {
             return Err(error(
-                "compiled HTTP policy requires its compiled activation path",
+                "compiled policy requires its compiled activation path",
             ));
         }
         self.verify_transform(plan.docket().transform.resolved())
@@ -672,7 +702,7 @@ impl Sdk {
         let _guard = self.intake.lock().await;
         self.validate_webhook(event_key, record_id, &payload)?;
         let plan = self.active(tenant, integration)?;
-        if plan.http_receiver().is_some() {
+        if plan.http_receiver().is_some() || plan.native_receiver().is_some() {
             return Err(error("receiver policy requires authorized intake"));
         }
         self.submit_record(&plan, event_key, record_id, payload, None)

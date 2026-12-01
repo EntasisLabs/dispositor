@@ -1,5 +1,7 @@
 # P10 — native RabbitMQ adapter
 
+See [P10 runtime integration](p10-runtime.md) for daemon configuration and durable dispatch.
+
 `dispositor-rabbitmq` is a Rust host adapter for AMQP 0-9-1, not a
 verified .NET parity claim. At [KeryxFlux `8a4caf5cceb332bee4a2a960cc7b37510657372d`](https://github.com/KeryxLabs/KeryxFlux/tree/8a4caf5cceb332bee4a2a960cc7b37510657372d):
 

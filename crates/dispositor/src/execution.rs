@@ -37,6 +37,7 @@ pub(crate) struct Engine {
     pub rt: SqliteRuntime,
     pub transforms: RwLock<HashMap<ResolvedTransform, Arc<dyn Transform>>>,
     pub backend: Option<Arc<dyn DurableTransform>>,
+    pub native_egress: std::sync::OnceLock<Arc<dyn crate::NativeEgress>>,
     pub blocking: Arc<Semaphore>,
     pub client: reqwest::Client,
     pub direct_client: reqwest::Client,
@@ -367,7 +368,18 @@ impl Engine {
         let engine = self;
         let d = plan.docket();
         let revision = plan.revision().0.as_str();
-        for destination in &d.destinations {
+        let http = d.destinations.iter().map(|target| {
+            (
+                target.id.as_str(),
+                plan.http_forwarding(&target.id)
+                    .and_then(|p| p.retry.as_ref()),
+            )
+        });
+        let native = plan
+            .native_destinations()
+            .iter()
+            .map(|(id, target)| (id.as_str(), target.retry.as_ref()));
+        for (destination, retry) in http.chain(native) {
             let identity = key(&[
                 "delivery",
                 &d.tenant,
@@ -375,7 +387,7 @@ impl Engine {
                 revision,
                 run,
                 record_id,
-                &destination.id,
+                destination,
             ]);
             engine
                 .stage(
@@ -385,13 +397,12 @@ impl Engine {
                         revision: revision.to_owned(),
                         run: run.to_owned(),
                         record_id: record_id.to_owned(),
-                        destination: destination.id.clone(),
+                        destination: destination.to_owned(),
                         output: output.clone(),
                         idempotency_key: identity,
                     },
                     run,
-                    plan.http_forwarding(&destination.id)
-                        .and_then(|p| p.retry.as_ref()),
+                    retry,
                 )
                 .await?;
         }
@@ -704,7 +715,7 @@ impl Engine {
                 engine
                     .stage_deliveries(&ctx, &plan, &run, &record_id, &output)
                     .await?;
-                Ok(json!({"stage":"record","deliveries_admitted":d.destinations.len()}))
+                Ok(json!({"stage":"record","deliveries_admitted":plan.destination_count()}))
             }
             Work::Enrichment { item, step, .. } => {
                 engine.execute_enrichment(&ctx, &plan, item, step).await
@@ -716,6 +727,29 @@ impl Engine {
                 idempotency_key,
                 ..
             } => {
+                if let Some(delivery) = plan.native_destinations().get(&destination) {
+                    let port = engine
+                        .native_egress
+                        .get()
+                        .ok_or_else(|| fatal("native delivery transport unavailable"))?;
+                    // Do not start a wire operation on a claim already lost. Stasis
+                    // also fences final results, including loss during the send.
+                    ctx.heartbeat()
+                        .await
+                        .map_err(|_| retry("delivery execution authority lost"))?;
+                    let outcome = port
+                        .send_once(crate::NativeAttempt {
+                            plan: &plan,
+                            destination: &destination,
+                            delivery,
+                            id: &idempotency_key,
+                            output: &output,
+                        })
+                        .await;
+                    return settle_delivery(outcome, &destination, |message| {
+                        JobConsumeError::retry(message)
+                    });
+                }
                 let dest = d
                     .destinations
                     .iter()
@@ -791,22 +825,26 @@ impl Engine {
                     }
                     Err(_) => DeliveryOutcome::Unknown,
                 };
-                match outcome {
-                    DeliveryOutcome::Confirmed => Ok(
-                        json!({"stage":"delivery","outcome":"confirmed","destination":destination}),
-                    ),
-                    DeliveryOutcome::RetryableRejection => {
-                        Err(retry_delivery("delivery retryable rejection"))
-                    }
-                    DeliveryOutcome::PermanentRejection => {
-                        Err(fatal("delivery permanent rejection"))
-                    }
-                    DeliveryOutcome::Unknown => Err(retry_delivery(
-                        "delivery unknown outcome; remote acceptance possible",
-                    )),
-                }
+                settle_delivery(outcome, &destination, retry_delivery)
             }
         }
+    }
+}
+
+fn settle_delivery(
+    outcome: DeliveryOutcome,
+    destination: &str,
+    retry_delivery: impl FnOnce(&str) -> JobConsumeError,
+) -> JobResult<Value> {
+    match outcome {
+        DeliveryOutcome::Confirmed => {
+            Ok(json!({"stage":"delivery","outcome":"confirmed","destination":destination}))
+        }
+        DeliveryOutcome::RetryableRejection => Err(retry_delivery("delivery retryable rejection")),
+        DeliveryOutcome::PermanentRejection => Err(fatal("delivery permanent rejection")),
+        DeliveryOutcome::Unknown => Err(retry_delivery(
+            "delivery unknown outcome; remote acceptance possible",
+        )),
     }
 }
 

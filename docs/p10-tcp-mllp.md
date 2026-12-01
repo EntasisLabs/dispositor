@@ -1,5 +1,7 @@
 # P10 TCP/MLLP — native Dispositor adapter
 
+See [P10 runtime integration](p10-runtime.md) for daemon configuration and durable dispatch.
+
 This is a **native Rust profile, not .NET parity**. The source reference is
 [KeryxFlux `8a4caf5cceb332bee4a2a960cc7b37510657372d`](https://github.com/KeryxLabs/KeryxFlux/tree/8a4caf5cceb332bee4a2a960cc7b37510657372d)
 (tree `12da8fb3d852bdc27cebb5b6c2ba65afe5d7fd75`). The pinned inventory places TCP

@@ -38,4 +38,4 @@ cargo run --locked --offline -j 2 -p dispositor-grpc --example grpc-loopback
 
 The tests use synthetic records, temporary SQLite files and ephemeral loopback listeners. They check body and protobuf caps with no job insert, malformed/non-unary rejection, shared concurrency and stalled-body deadlines, an injected SQLite write error and a dropped receipt followed by same-key replay after reopening SQLite, revision fencing, and actual single-RPC outbound outcomes. The [loopback example](../examples/transports/grpc/roundtrip.rs) admits one record without starting a worker.
 
-The daemon/compiler must still authorize a listener and its exact plan, replace it when the plan changes, and give outbound execution a retained literal destination and a persisted identity to pass to `send`. Mapping transport outcomes to durable execution state, configuration/schema, cross-transport policy and production edge security are not implemented here.
+See [P10 runtime integration](p10-runtime.md) for daemon/compiler authorization, lifecycle and durable dispatch.

@@ -216,8 +216,6 @@ impl Engine {
         self.check_enrichment_object(&output)?;
         self.stage_deliveries(ctx, plan, &item.run, &item.record_id, &output)
             .await?;
-        Ok(
-            json!({"stage":"enrichment_forward","deliveries_admitted":plan.docket().destinations.len()}),
-        )
+        Ok(json!({"stage":"enrichment_forward","deliveries_admitted":plan.destination_count()}))
     }
 }

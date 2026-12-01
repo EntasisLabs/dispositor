@@ -327,3 +327,106 @@ mod p06;
 
 #[path = "p07.rs"]
 mod p07;
+
+struct LeaseRace {
+    calls: AtomicUsize,
+    received: Notify,
+    release: Notify,
+    attempts: Mutex<Vec<(String, String, Value)>>,
+}
+
+#[async_trait::async_trait]
+impl crate::NativeEgress for LeaseRace {
+    fn authorized(
+        &self,
+        _: &IntegrationPlan,
+        _: &str,
+        _: &contracts::docket::native::Delivery,
+    ) -> bool {
+        true
+    }
+    async fn send_once(&self, attempt: crate::NativeAttempt<'_>) -> contracts::DeliveryOutcome {
+        self.attempts.lock().unwrap().push((
+            attempt.id.to_owned(),
+            attempt.plan.revision().0.clone(),
+            attempt.output.clone(),
+        ));
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.received.notify_one();
+            self.release.notified().await;
+            contracts::DeliveryOutcome::Confirmed // stale success must not settle
+        } else {
+            contracts::DeliveryOutcome::PermanentRejection
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_dispatch_lost_lease_cannot_overwrite_new_outcome() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = db(&tmp);
+    let clock = Arc::new(ManualClock(EPOCH.into()));
+    let transport = Arc::new(LeaseRace {
+        calls: 0.into(),
+        received: Notify::new(),
+        release: Notify::new(),
+        attempts: Mutex::new(Vec::new()),
+    });
+    let sdk = open(&path, clock.clone());
+    let candidate = ReceiverCandidate::lower(&compile_yaml("name: sample\nversion: 1.0.0\ntype: receiver\nplugin_location: inert.dll\nreceiver: {type: grpc, native: {profile: grpc, listen: '127.0.0.1:7891'}}\nforwarding:\n  destinations:\n    - {name: sink, type: grpc, native: {profile: grpc, address: '127.0.0.1:7892'}}\n").unwrap(), Some(&ReceiverBinding { version: 1, tenant: "fixture".into(), entrypoint: "echo".into(), bundle_digest: format!("sha256:{}", "a".repeat(64)) })).unwrap();
+    sdk.install_native_egress(transport.clone()).unwrap();
+    sdk.activate_single_keryx_receiver(&candidate)
+        .await
+        .unwrap();
+    sdk.submit_authorized_receiver(
+        candidate.plan(),
+        "input",
+        "input",
+        json!({"record":1}),
+        tokio::time::Instant::now() + Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    sdk.process_once("transform").await.unwrap().unwrap();
+    let worker = sdk.clone();
+    let old = tokio::spawn(async move { worker.process_once("old-owner").await });
+    tokio::time::timeout(Duration::from_secs(3), transport.received.notified())
+        .await
+        .unwrap();
+    let takeover = open(&path, clock.clone());
+    takeover.install_native_egress(transport.clone()).unwrap();
+    clock.set(60);
+    takeover.engine.rt.recover_stale_now().await.unwrap();
+    clock.set(120);
+    let id = takeover.process_once("new-owner").await.unwrap().unwrap();
+    let inspect = || async {
+        takeover
+            .inspect()
+            .await
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|job| job.id == id)
+            .unwrap()
+    };
+    let settled = inspect().await;
+    assert_eq!(settled.state, "DeadLetter");
+    assert_eq!(
+        settled.error.as_deref(),
+        Some("delivery permanent rejection")
+    );
+    transport.release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(3), old)
+        .await
+        .unwrap()
+        .unwrap();
+    let final_state = inspect().await;
+    assert_eq!(final_state.state, settled.state);
+    assert_eq!(final_state.error, settled.error);
+    assert_eq!(final_state.outcomes, settled.outcomes);
+    assert_eq!(final_state.execution_epoch, settled.execution_epoch);
+    let attempts = transport.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], attempts[1]);
+    assert_eq!(attempts[1].0, id);
+}

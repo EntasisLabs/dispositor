@@ -1,6 +1,7 @@
 //! Thin, loopback-only milestone fixture host. Embedders use the same SDK.
 mod p01;
 mod p03;
+mod p10;
 
 use axum::{
     Json, Router,
@@ -187,6 +188,17 @@ fn read_keryx(path: &str) -> io::Result<String> {
         .map_err(|_| io::Error::other("docket must be UTF-8"))
 }
 
+async fn wait_shutdown() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -265,7 +277,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 read_docket
             };
             let input = read_candidate(&file);
-            let (sdk, mut previous) = if poller_mode {
+            // Bind the management/HTTP socket before activation starts listeners.
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            let (sdk, mut previous, mut ingress) = if poller_mode {
                 let backend = Arc::new(grapheme_backend(true)?);
                 let sdk = p01::start_poller(
                     db,
@@ -278,7 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matrix_mode,
                 )
                 .await?;
-                (sdk, input.ok())
+                (sdk, input.ok(), None)
             } else if keryx_mode {
                 let mut options = Options {
                     concurrency,
@@ -292,8 +306,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or("DISPOSITOR_RECEIVER_MAX_PENDING must be in 1..=10000")?;
                 }
                 let backend = Arc::new(grapheme_backend(true)?);
-                let sdk = p01::start(db, options, &input, backend).await?;
-                (sdk, input.ok())
+                let (sdk, ingress) = p01::start(db, options, &input, backend).await?;
+                (sdk, input.ok(), ingress)
             } else {
                 if input
                     .as_ref()
@@ -318,27 +332,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Err(e) => return Err(io::Error::new(e.kind(), e.to_string()).into()),
                 };
-                (sdk, previous)
+                (sdk, previous, None)
             };
             let watch_sdk = sdk.clone();
+            let (watch_stop, mut shutdown) = tokio::sync::watch::channel(());
             let watcher = tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
                     match read_candidate(&file) {
                         Ok(text) if previous.as_ref() != Some(&text) => {
                             if keryx_mode {
                                 match p01::ready_candidate(&text) {
-                                    Ok(candidate) => match watch_sdk
-                                        .activate_single_keryx_receiver(&candidate)
-                                        .await
-                                    {
-                                        Ok(verified) => {
-                                            eprintln!("activated {}", verified.plan_revision)
+                                    Ok(candidate) => {
+                                        match p10::prepare(candidate.plan(), ingress.as_ref()).await
+                                        {
+                                            Ok(socket) => match watch_sdk
+                                                .activate_single_keryx_receiver(&candidate)
+                                                .await
+                                            {
+                                                Ok(verified) => {
+                                                    if !ingress.as_ref().is_some_and(|old| {
+                                                        old.matches(candidate.plan())
+                                                    }) {
+                                                        // Activation changes the durable fence before draining the old session.
+                                                        if let Some(old) = ingress.take() {
+                                                            old.stop().await;
+                                                        }
+                                                        ingress = p10::Ingress::start(
+                                                            watch_sdk.clone(),
+                                                            candidate.plan().clone(),
+                                                            socket,
+                                                        );
+                                                    }
+                                                    eprintln!(
+                                                        "activated {}",
+                                                        verified.plan_revision
+                                                    );
+                                                }
+                                                Err(e) => eprintln!(
+                                                    "receiver candidate activation failed: {e}"
+                                                ),
+                                            },
+                                            Err(e) => eprintln!("receiver candidate rejected: {e}"),
                                         }
-                                        Err(e) => {
-                                            eprintln!("receiver candidate activation failed: {e}")
-                                        }
-                                    },
+                                    }
                                     Err(e) => eprintln!("receiver candidate rejected: {e}"),
                                 }
                                 previous = Some(text);
@@ -376,6 +417,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ => {}
                     }
+                }
+                if let Some(ingress) = ingress {
+                    ingress.stop().await;
                 }
             });
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -417,17 +461,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 router(sdk)
             };
-            let listener = tokio::net::TcpListener::bind(address).await?;
             eprintln!(
                 "dispositord fixture listening on {}",
                 listener.local_addr()?
             );
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+            let mut serve_stop = watch_stop.subscribe();
+            let signal = tokio::spawn(async move {
+                wait_shutdown().await;
+                let _ = watch_stop.send(());
+            });
+            let served = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = serve_stop.changed().await;
                 })
-                .await?;
-            watcher.abort();
+                .await;
+            signal.abort();
+            let _ = signal.await;
+            let _ = watcher.await;
             if let Some(scheduler) = scheduler {
                 scheduler.abort();
             }
@@ -437,6 +487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for worker in workers {
                 let _ = worker.await;
             }
+            served?;
         }
         _ => return Err(usage.into()),
     }

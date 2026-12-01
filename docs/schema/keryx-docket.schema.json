@@ -72,6 +72,26 @@
       ],
       "type": "object"
     },
+    "Broker": {
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "credential_ref": {
+          "type": "string"
+        },
+        "vhost": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "credential_ref",
+        "vhost"
+      ],
+      "type": "object"
+    },
     "DateVariable": {
       "additionalProperties": false,
       "properties": {
@@ -182,6 +202,16 @@
         },
         "name": {
           "type": "string"
+        },
+        "native": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Target"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "partition_key": {
           "type": [
@@ -711,6 +741,16 @@
             "null"
           ]
         },
+        "native": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Receiver2"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "port": {
           "format": "uint16",
           "minimum": 0.0,
@@ -759,6 +799,90 @@
         "type"
       ],
       "type": "object"
+    },
+    "Receiver2": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "listen": {
+              "type": "string"
+            },
+            "profile": {
+              "enum": [
+                "grpc"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "listen",
+            "profile"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "listen": {
+              "type": "string"
+            },
+            "peer_id": {
+              "type": "string"
+            },
+            "peer_ip": {
+              "format": "ip",
+              "type": "string"
+            },
+            "profile": {
+              "enum": [
+                "mllp"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "listen",
+            "peer_id",
+            "peer_ip",
+            "profile"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "broker": {
+              "$ref": "#/definitions/Broker"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "prefetch": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "profile": {
+              "enum": [
+                "rabbitmq"
+              ],
+              "type": "string"
+            },
+            "queue": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "broker",
+            "namespace",
+            "prefetch",
+            "profile",
+            "queue"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RetryPolicy": {
       "additionalProperties": false,
@@ -914,6 +1038,75 @@
         "name"
       ],
       "type": "object"
+    },
+    "Target": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "profile": {
+              "enum": [
+                "grpc"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "address",
+            "profile"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "profile": {
+              "enum": [
+                "mllp"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "address",
+            "profile"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "broker": {
+              "$ref": "#/definitions/Broker"
+            },
+            "exchange": {
+              "type": "string"
+            },
+            "profile": {
+              "enum": [
+                "rabbitmq"
+              ],
+              "type": "string"
+            },
+            "routing_key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "broker",
+            "exchange",
+            "profile",
+            "routing_key"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Telemetry": {
       "additionalProperties": false,
