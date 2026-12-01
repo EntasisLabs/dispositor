@@ -1,0 +1,10 @@
+version: 1
+tenant: synthetic
+integration: mllp-intake
+transform:
+  entrypoint: echo
+  artifact_digest: synthetic-echo-v1
+webhook: true
+destinations:
+  - id: unused-fixture
+    url: http://127.0.0.1:9/not-called
