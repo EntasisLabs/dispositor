@@ -1,11 +1,15 @@
 //! KeryxFlux declaration reader and compiler, separate from the M1 runtime dialect.
 mod model;
 mod paging;
+mod receiver;
+
 mod template;
 mod validate;
 mod zones;
 
 pub use model::*;
+pub use receiver::{ReceiverBinding, lower_receiver, validate_receiver_plan};
+
 pub use template::{RenderedTemplate, resolve_date};
 
 use chrono::{DateTime, Utc};

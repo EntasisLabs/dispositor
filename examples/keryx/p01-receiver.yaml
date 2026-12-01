@@ -1,0 +1,14 @@
+# Declarative input for P01; compile it normally, then pair it with an explicit binding.
+name: sample
+version: 1.0.0
+type: receiver
+plugin_location: /not-installed/LegacyReceiver.dll
+receiver:
+  type: http
+  endpoint: /webhooks/fixture/sample
+forwarding:
+  destinations:
+    - name: sink
+      type: http
+      url: http://127.0.0.1:8091/a
+      method: POST

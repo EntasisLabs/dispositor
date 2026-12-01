@@ -65,6 +65,15 @@ impl BundleStore {
         Ok(Self { root })
     }
 
+    /// Open an existing store without creating files or directories.
+    pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, TransformFailure> {
+        let root = fs::canonicalize(root.as_ref()).map_err(storage)?;
+        if !root.join("blobs").is_dir() {
+            return Err(missing("missing bundle store"));
+        }
+        Ok(Self { root })
+    }
+
     /// Compile with the pinned headless SDK and publish the manifest **last**.
     /// On failure the host must leave its previous active plan unchanged.
     pub fn compile_and_publish(
@@ -231,6 +240,32 @@ fn validate_wasm(bytes: &[u8]) -> Result<(), TransformFailure> {
         return Err(permanent("module is not portable WebAssembly v1"));
     }
     Ok(())
+}
+
+impl VerifiedBundle {
+    pub(crate) fn verify_p01_artifact(&self) -> Result<(), TransformFailure> {
+        let artifact = &self.artifact;
+        let mir = &artifact.payload.mir;
+        let mir_bytes = serde_json::to_vec(mir).map_err(|_| permanent("invalid Grapheme MIR"))?;
+        if artifact.payload.format != "grapheme.mir.v1"
+            || artifact.integrity_hash != sha256(&mir_bytes)
+            || !artifact
+                .required_capabilities
+                .iter()
+                .all(|required| mir.capabilities.iter().any(|cap| &cap.0 == required))
+        {
+            return Err(permanent("invalid Grapheme artifact format or integrity"));
+        }
+        if !mir.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|inst| matches!(inst, MirInst::Call { .. }))
+        {
+            return Err(permanent("entrypoint must declare a portable module call"));
+        }
+        Ok(())
+    }
 }
 
 fn validate_contract(

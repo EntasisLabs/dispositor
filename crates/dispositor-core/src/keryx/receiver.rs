@@ -1,0 +1,411 @@
+//! P01 lowering only. No I/O and no interpretation of the CLR path.
+use super::{Destination, Docket, DocketType, Forwarding, Ingress, Plan, Receiver, SpecError};
+use crate::docket::{self, HttpDestination, IntegrationPlan, TransformRef};
+use serde::Deserialize;
+use url::{Host, Url};
+
+/// Operator-supplied binding, independent of the imported CLR declaration.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverBinding {
+    pub version: u32,
+    pub tenant: String,
+    pub entrypoint: String,
+    /// SHA-256 of the M1 bundle manifest (which pins the script and WASM bytes).
+    pub bundle_digest: String,
+}
+
+fn invalid(path: &str, reason: &str) -> SpecError {
+    SpecError(format!("{path}: {reason}"))
+}
+
+macro_rules! absent {
+    ($($value:ident => $path:literal),* $(,)?) => {$({
+        if $value.is_some() {
+            return Err(invalid($path, "not supported by the P01 receiver"));
+        }
+    })*};
+}
+
+/// Lower one compiled receiver to the existing M1 plan. Passing this pure step
+/// does not establish that the bundle is present or approved for execution.
+pub fn lower_receiver(
+    plan: &Plan,
+    binding: Option<&ReceiverBinding>,
+) -> Result<IntegrationPlan, SpecError> {
+    // Exhaustive patterns make additions to the declaration model opt-in here.
+    let Docket {
+        name,
+        version: _,
+        kind,
+        plugin_location: _,
+        receiver: _,
+        scheduler,
+        forwarding: _,
+        telemetry,
+        configuration,
+        date_variables,
+        base_configuration,
+        tenants,
+        endpoints,
+        overrides,
+        multi_tenant,
+        error_handling,
+        pagination,
+    } = plan.docket();
+    if *kind != DocketType::Receiver {
+        return Err(invalid("type", "P01 supports only receiver dockets"));
+    }
+    absent!(scheduler => "scheduler", telemetry => "telemetry", configuration => "configuration",
+        date_variables => "date_variables", base_configuration => "base_configuration",
+        tenants => "tenants", endpoints => "endpoints", overrides => "overrides",
+        multi_tenant => "multi_tenant", error_handling => "error_handling", pagination => "pagination");
+    if !docket::valid_id(name) {
+        return Err(invalid("name", "invalid M1 integration identifier"));
+    }
+    let [job] = plan.jobs() else {
+        return Err(invalid("type", "expected one compiled receiver job"));
+    };
+    let Ingress::Receiver { declaration } = &job.ingress else {
+        return Err(invalid("receiver", "expected a compiled receiver"));
+    };
+    let Receiver {
+        kind,
+        endpoint,
+        queue_or_topic,
+        port,
+        authentication,
+        rate_limiting,
+        processing,
+        connection_env,
+        queue,
+        consumer,
+    } = declaration.as_ref();
+    if kind != "http" {
+        return Err(invalid("receiver.type", "expected http"));
+    }
+    absent!(queue_or_topic => "receiver.queue_or_topic", port => "receiver.port",
+        authentication => "receiver.authentication", rate_limiting => "receiver.rate_limiting",
+        processing => "receiver.processing", connection_env => "receiver.connection_env",
+        queue => "receiver.queue", consumer => "receiver.consumer");
+
+    let Forwarding { destinations } = &job.forwarding;
+    let [destination] = destinations.as_slice() else {
+        return Err(invalid(
+            "forwarding.destinations",
+            "expected exactly one destination",
+        ));
+    };
+    let Destination {
+        name: destination_id,
+        kind,
+        url,
+        method,
+        headers,
+        bootstrap_servers,
+        connection_env,
+        exchange,
+        topic,
+        partition_key,
+        host,
+        port,
+        timeout_seconds,
+        retry_policy,
+        routing_key,
+        persistent,
+    } = destination;
+    if !docket::valid_id(destination_id) {
+        return Err(invalid(
+            "forwarding.destinations[0].name",
+            "invalid M1 destination identifier",
+        ));
+    }
+    if kind != "http" {
+        return Err(invalid("forwarding.destinations[0].type", "expected http"));
+    }
+    if method.as_deref().is_some_and(|verb| verb != "POST") {
+        return Err(invalid(
+            "forwarding.destinations[0].method",
+            "only POST is supported",
+        ));
+    }
+    if *timeout_seconds != 30 {
+        return Err(invalid(
+            "forwarding.destinations[0].timeout_seconds",
+            "custom timeout not supported",
+        ));
+    }
+    absent!(headers => "forwarding.destinations[0].headers",
+        bootstrap_servers => "forwarding.destinations[0].bootstrap_servers",
+        connection_env => "forwarding.destinations[0].connection_env",
+        exchange => "forwarding.destinations[0].exchange", topic => "forwarding.destinations[0].topic",
+        partition_key => "forwarding.destinations[0].partition_key", host => "forwarding.destinations[0].host",
+        port => "forwarding.destinations[0].port", retry_policy => "forwarding.destinations[0].retry_policy",
+        routing_key => "forwarding.destinations[0].routing_key", persistent => "forwarding.destinations[0].persistent");
+    let url = url
+        .as_deref()
+        .filter(|url| local_http_url(url))
+        .ok_or_else(|| {
+            invalid(
+                "forwarding.destinations[0].url",
+                "expected literal loopback HTTP URL without credentials, query or fragment",
+            )
+        })?;
+
+    let binding =
+        binding.ok_or_else(|| invalid("binding", "explicit Grapheme binding required"))?;
+    if binding.version != 1 {
+        return Err(invalid("binding.version", "unsupported binding version"));
+    }
+    if !docket::valid_id(&binding.tenant) {
+        return Err(invalid("binding.tenant", "invalid M1 tenant identifier"));
+    }
+    if !docket::valid_id(&binding.entrypoint) {
+        return Err(invalid(
+            "binding.entrypoint",
+            "invalid M1 entrypoint identifier",
+        ));
+    }
+    if !binding
+        .bundle_digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return Err(invalid(
+            "binding.bundle_digest",
+            "expected lowercase sha256 digest",
+        ));
+    }
+    let route = format!("/webhooks/{}/{name}", binding.tenant);
+    if endpoint.as_deref() != Some(route.as_str()) {
+        return Err(invalid(
+            "receiver.endpoint",
+            "must equal /webhooks/{binding.tenant}/{name}",
+        ));
+    }
+
+    let lowered = docket::compile(docket::Docket {
+        version: 1,
+        tenant: binding.tenant.clone(),
+        integration: name.clone(),
+        transform: TransformRef {
+            entrypoint: binding.entrypoint.clone(),
+            artifact_digest: binding.bundle_digest.clone(),
+        },
+        poll: None,
+        webhook: true,
+        destinations: vec![HttpDestination {
+            id: destination_id.clone(),
+            url: url.to_owned(),
+        }],
+    })
+    .map_err(|_| invalid("receiver", "invalid lowered M1 plan"))?;
+    validate_receiver_plan(&lowered)?;
+    Ok(lowered)
+}
+
+/// Check the supported runtime shape when resuming a retained M1 plan.
+/// The dedicated host must keep its own database; this is not provenance.
+pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
+    let d = plan.docket();
+    if !d.webhook || d.poll.is_some() || d.destinations.len() != 1 {
+        return Err(invalid(
+            "receiver",
+            "expected a single M1 webhook without polling",
+        ));
+    }
+    if !local_http_url(&d.destinations[0].url) {
+        return Err(invalid(
+            "forwarding.destinations[0].url",
+            "expected literal loopback HTTP URL",
+        ));
+    }
+    if [d.tenant.as_str(), d.integration.as_str()]
+        .iter()
+        .any(|segment| matches!(*segment, "." | ".."))
+    {
+        return Err(invalid(
+            "receiver.endpoint",
+            "dot path segments are not routable",
+        ));
+    }
+    Ok(())
+}
+
+fn local_http_url(raw: &str) -> bool {
+    raw.starts_with("http://")
+        && !raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "{}\\".contains(c))
+        && Url::parse(raw).is_ok_and(|url| {
+            // Reject WHATWG-normalized host aliases (e.g. 127.1) and empty userinfo.
+            let authority = raw[7..].split('/').next().unwrap_or_default();
+            let literal = match url.host() {
+                Some(Host::Ipv4(ip)) if ip.is_loopback() => ip.to_string(),
+                Some(Host::Ipv6(ip)) if ip.is_loopback() => format!("[{ip}]"),
+                _ => return false,
+            };
+            authority.strip_prefix(&literal).is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix
+                        .strip_prefix(':')
+                        .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
+            }) && url.query().is_none()
+                && url.fragment().is_none()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const YAML: &str = include_str!("../../../../examples/keryx/p01-receiver.yaml");
+
+    fn binding() -> ReceiverBinding {
+        ReceiverBinding {
+            version: 1,
+            tenant: "fixture".into(),
+            entrypoint: "Normalize".into(),
+            bundle_digest: format!("sha256:{}", "a".repeat(64)),
+        }
+    }
+
+    #[test]
+    fn clr_path_is_not_an_execution_input() {
+        let declaration = super::super::compile_yaml(YAML).unwrap();
+        let changed = super::super::compile_yaml(
+            &YAML.replace("/not-installed/LegacyReceiver.dll", "other/never-load.dll"),
+        )
+        .unwrap();
+        let binding = binding();
+        let first = lower_receiver(&declaration, Some(&binding)).unwrap();
+        let second = lower_receiver(&changed, Some(&binding)).unwrap();
+        assert_ne!(declaration.revision(), changed.revision());
+        assert_eq!(first.revision(), second.revision());
+        assert_eq!(
+            first.docket().transform.artifact_digest,
+            binding.bundle_digest
+        );
+        assert!(!first.canonical_json().contains(".dll"));
+    }
+
+    #[test]
+    fn unsupported_declarations_are_named_before_effects() {
+        for (docket, path) in [
+            (format!("{YAML}configuration: {{}}\n"), "configuration"),
+            (format!("{YAML}telemetry: {{}}\n"), "telemetry"),
+            (
+                YAML.replace(
+                    "  endpoint:",
+                    "  rate_limiting: {enabled: false}\n  endpoint:",
+                ),
+                "receiver.rate_limiting",
+            ),
+            (
+                YAML.replace("  endpoint:", "  processing: {mode: sync}\n  endpoint:"),
+                "receiver.processing",
+            ),
+            (
+                YAML.replace("/webhooks/fixture/sample", "/receive/sample"),
+                "receiver.endpoint",
+            ),
+            (
+                YAML.replacen("  type: http", "  type: rabbitmq", 1),
+                "receiver.type",
+            ),
+            (
+                YAML.replace("method: POST", "method: PUT"),
+                "forwarding.destinations[0].method",
+            ),
+            (
+                YAML.replace("method: POST", "headers: {Authorization: SECRET}"),
+                "forwarding.destinations[0].headers",
+            ),
+            (
+                YAML.replace("method: POST", "retry_policy: {}"),
+                "forwarding.destinations[0].retry_policy",
+            ),
+            (
+                YAML.replace("method: POST", "timeout_seconds: 11"),
+                "forwarding.destinations[0].timeout_seconds",
+            ),
+            (
+                YAML.replace("method: POST", "topic: unexpected"),
+                "forwarding.destinations[0].topic",
+            ),
+            (
+                format!("{YAML}    - {{name: two, type: http, url: 'http://127.0.0.1/two'}}\n"),
+                "forwarding.destinations",
+            ),
+        ] {
+            let compiled = super::super::compile_yaml(&docket).unwrap();
+            let fail = lower_receiver(&compiled, Some(&binding()))
+                .unwrap_err()
+                .to_string();
+            assert!(fail.starts_with(&format!("{path}:")), "{fail}");
+            assert!(!fail.contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn only_literal_loopback_urls_and_exact_binding_fields_are_accepted() {
+        let declaration = super::super::compile_yaml(YAML).unwrap();
+        for (binding, path) in [
+            (None, "binding"),
+            (
+                Some(ReceiverBinding {
+                    version: 2,
+                    ..binding()
+                }),
+                "binding.version",
+            ),
+            (
+                Some(ReceiverBinding {
+                    tenant: "bad/tenant".into(),
+                    ..binding()
+                }),
+                "binding.tenant",
+            ),
+            (
+                Some(ReceiverBinding {
+                    entrypoint: "".into(),
+                    ..binding()
+                }),
+                "binding.entrypoint",
+            ),
+            (
+                Some(ReceiverBinding {
+                    bundle_digest: "latest".into(),
+                    ..binding()
+                }),
+                "binding.bundle_digest",
+            ),
+        ] {
+            let fail = lower_receiver(&declaration, binding.as_ref())
+                .unwrap_err()
+                .to_string();
+            assert!(fail.starts_with(&format!("{path}:")), "{fail}");
+        }
+        for url in [
+            "http://localhost/a",
+            "http://127.1/a",
+            "http://169.254.1.1/a",
+            "https://127.0.0.1/a",
+            "http://user@127.0.0.1/a",
+            "http://@127.0.0.1/a",
+            "http://127.0.0.1:0/a",
+            "http://127.0.0.1/{id}",
+            "http://127.0.0.1/${ENV}",
+            "http://127.0.0.1/a?token=SECRET",
+            "http://127.0.0.1/a#fragment",
+        ] {
+            assert!(!local_http_url(url), "{url}");
+        }
+        assert!(local_http_url("http://127.0.0.1:8080/a"));
+        assert!(local_http_url("http://[::1]:8080/a"));
+    }
+}

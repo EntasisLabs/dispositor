@@ -1,4 +1,6 @@
 //! Thin, loopback-only milestone fixture host. Embedders use the same SDK.
+mod p01;
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path as RoutePath, State},
@@ -86,17 +88,11 @@ fn open(
         ..Default::default()
     };
     if !native_fixture {
-        let dir =
-            std::env::var_os("DISPOSITOR_BUNDLE_DIR").ok_or("DISPOSITOR_BUNDLE_DIR required")?;
-        let policy = std::env::var_os("DISPOSITOR_MODULE_POLICY")
-            .ok_or("DISPOSITOR_MODULE_POLICY required")?;
-        let approved = serde_json::from_slice(&read_bounded(Path::new(&policy), 64 * 1024)?)
-            .map_err(|_| io::Error::other("invalid module policy JSON"))?;
-        let store = BundleStore::open(Path::new(&dir)).map_err(bridge_error)?;
-        let backend =
-            GraphemeTransform::with_trusted_modules(store, approved, ExecutionLimits::default())
-                .map_err(bridge_error)?;
-        return Ok(Sdk::open_with_transform(db, options, Arc::new(backend))?);
+        return Ok(Sdk::open_with_transform(
+            db,
+            options,
+            Arc::new(grapheme_backend(false)?),
+        )?);
     }
     let sdk = Sdk::open(db, options)?;
     sdk.register_transform(
@@ -108,6 +104,32 @@ fn open(
     )?;
     Ok(sdk)
 }
+fn grapheme_backend(existing_only: bool) -> Result<GraphemeTransform, Box<dyn std::error::Error>> {
+    let dir = std::env::var_os("DISPOSITOR_BUNDLE_DIR").ok_or("DISPOSITOR_BUNDLE_DIR required")?;
+    let policy =
+        std::env::var_os("DISPOSITOR_MODULE_POLICY").ok_or("DISPOSITOR_MODULE_POLICY required")?;
+    let approved = serde_json::from_slice(&read_bounded(Path::new(&policy), 64 * 1024)?)
+        .map_err(|_| io::Error::other("invalid module policy JSON"))?;
+    let store = if existing_only {
+        BundleStore::open_existing(Path::new(&dir))
+    } else {
+        BundleStore::open(Path::new(&dir))
+    }
+    .map_err(bridge_error)?;
+    Ok(
+        GraphemeTransform::with_trusted_modules(store, approved, ExecutionLimits::default())
+            .map_err(bridge_error)?,
+    )
+}
+
+fn router(sdk: Sdk) -> Router {
+    Router::new()
+        .route("/webhooks/{tenant}/{integration}", post(webhook))
+        .route("/inspect", get(inspect))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .with_state(sdk)
+}
+
 async fn activate_docket(sdk: &Sdk, yaml: &str) -> Result<String, Box<dyn std::error::Error>> {
     if keryx::is_keryx_document(yaml) {
         return Err(keryx::UNSUPPORTED_M1.into());
@@ -167,7 +189,7 @@ fn read_keryx(path: &str) -> io::Result<String> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB [127.0.0.1:8080] [workers=4]. run requires DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
+    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-keryx PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-keryx and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
     match args.get(1).map(String::as_str) {
         Some("docket") => return docket_cli(&args[2..]),
         Some("validate" | "plan") => {
@@ -211,7 +233,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json!({"entrypoint":reference.entrypoint,"artifact_digest":reference.artifact_digest,"module_digest":module_digest})
             );
         }
-        Some("run" | "run-native-fixture") => {
+        Some("receiver-capabilities") if args.len() == 3 => {
+            let candidate = p01::candidate(&p01::read(&args[2])?)?;
+            let backend = grapheme_backend(true)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&candidate.capabilities(&backend)?)?
+            );
+        }
+        Some("run" | "run-native-fixture" | "run-keryx") => {
             let file = args.get(2).ok_or(usage)?.clone();
             let db = args.get(3).ok_or(usage)?;
             let address: std::net::SocketAddr = args
@@ -225,36 +255,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let concurrency = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(4);
-            let input = read_docket(&file);
-            if input
-                .as_ref()
-                .is_ok_and(|yaml| keryx::is_keryx_document(yaml))
-            {
-                return Err(keryx::UNSUPPORTED_M1.into());
-            }
-            let sdk = open(db, concurrency, args[1] == "run-native-fixture")?;
-            let mut previous = match input {
-                Ok(yaml) => {
-                    if let Err(rejected) = activate_docket(&sdk, &yaml).await {
-                        if sdk.resume_single().await.is_err() {
-                            return Err(rejected);
+            let keryx_mode = args[1] == "run-keryx";
+            let read_candidate = if keryx_mode { p01::read } else { read_docket };
+            let input = read_candidate(&file);
+            let (sdk, mut previous) = if keryx_mode {
+                let options = Options {
+                    concurrency,
+                    ..Default::default()
+                };
+                let backend = Arc::new(grapheme_backend(true)?);
+                let sdk = p01::start(db, options, &input, backend).await?;
+                (sdk, input.ok())
+            } else {
+                if input
+                    .as_ref()
+                    .is_ok_and(|yaml| keryx::is_keryx_document(yaml))
+                {
+                    return Err(keryx::UNSUPPORTED_M1.into());
+                }
+                let sdk = open(db, concurrency, args[1] == "run-native-fixture")?;
+                let previous = match &input {
+                    Ok(yaml) => {
+                        if let Err(rejected) = activate_docket(&sdk, yaml).await {
+                            if sdk.resume_single().await.is_err() {
+                                return Err(rejected);
+                            }
+                            eprintln!("startup docket rejected; resumed verified active revision");
                         }
-                        eprintln!("startup docket rejected; resumed verified active revision");
+                        Some(yaml.clone())
                     }
-                    Some(yaml)
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    sdk.clear_active().await?;
-                    None
-                }
-                Err(e) => return Err(e.into()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        sdk.clear_active().await?;
+                        None
+                    }
+                    Err(e) => return Err(io::Error::new(e.kind(), e.to_string()).into()),
+                };
+                (sdk, previous)
             };
             let watch_sdk = sdk.clone();
             let watcher = tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    match read_docket(&file) {
+                    match read_candidate(&file) {
                         Ok(text) if previous.as_ref() != Some(&text) => {
+                            if keryx_mode {
+                                match p01::candidate(&text) {
+                                    Ok(candidate) => match watch_sdk
+                                        .activate_single_keryx_receiver(&candidate)
+                                        .await
+                                    {
+                                        Ok(verified) => {
+                                            eprintln!("activated {}", verified.plan_revision)
+                                        }
+                                        Err(e) => {
+                                            eprintln!("receiver candidate activation failed: {e}")
+                                        }
+                                    },
+                                    Err(e) => eprintln!("receiver candidate rejected: {e}"),
+                                }
+                                previous = Some(text);
+                                continue;
+                            }
                             match activate_docket(&watch_sdk, &text).await {
                                 Ok(revision) => eprintln!("activated {revision}"),
                                 Err(_) => eprintln!(
@@ -264,7 +325,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             previous = Some(text);
                         }
                         Err(e)
-                            if e.kind() == io::ErrorKind::NotFound
+                            if !keryx_mode
+                                && e.kind() == io::ErrorKind::NotFound
                                 && previous.is_some()
                                 && watch_sdk.clear_active().await.is_ok() =>
                         {
@@ -299,19 +361,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }));
             }
             let scheduler_sdk = sdk.clone();
-            let scheduler = tokio::spawn(async move {
-                loop {
-                    if scheduler_sdk.tick().await.is_err() {
-                        eprintln!("schedule reconciliation failed");
+            let scheduler = (!keryx_mode).then(|| {
+                tokio::spawn(async move {
+                    loop {
+                        if scheduler_sdk.tick().await.is_err() {
+                            eprintln!("schedule reconciliation failed");
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+                })
             });
-            let app = Router::new()
-                .route("/webhooks/{tenant}/{integration}", post(webhook))
-                .route("/inspect", get(inspect))
-                .layer(DefaultBodyLimit::max(1024 * 1024))
-                .with_state(sdk);
+            let app = router(sdk);
             let listener = tokio::net::TcpListener::bind(address).await?;
             eprintln!(
                 "dispositord fixture listening on {}",
@@ -323,7 +383,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await?;
             watcher.abort();
-            scheduler.abort();
+            if let Some(scheduler) = scheduler {
+                scheduler.abort();
+            }
             // Do not cancel active jobs at shutdown. Let bounded HTTP/native fixture
             // calls finish; forcibly terminating the process relies on Stasis leases.
             let _ = stop_tx.send(true);

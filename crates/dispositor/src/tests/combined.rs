@@ -349,3 +349,58 @@ async fn missing_denied_and_fatal_portable_failures_are_classified_and_redacted(
     assert!(!serde_json::to_string(&i).unwrap().contains("DO-NOT-LOG"));
     assert!(remote.remote.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_compiled_receiver_uses_the_same_pinned_activation_gate() {
+    use crate::contracts::keryx;
+
+    let fixture = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = db(&dir);
+    let root = dir.path().join("bundles");
+    let a = publish(&root, A);
+    let b = publish(&root, B);
+    let compiled = keryx::compile_yaml(
+        &include_str!("../../../../examples/keryx/p01-receiver.yaml")
+            .replace("http://127.0.0.1:8091/a", &format!("{}/a", fixture.base)),
+    )
+    .unwrap();
+    let bind = |reference: &ResolvedTransform| {
+        crate::ReceiverCandidate::lower(
+            &compiled,
+            Some(&keryx::ReceiverBinding {
+                version: 1,
+                tenant: "fixture".into(),
+                entrypoint: reference.entrypoint.clone(),
+                bundle_digest: reference.artifact_digest.clone(),
+            }),
+        )
+        .unwrap()
+    };
+    // This embedder approves A's exact WASM digest but does not approve B.
+    let sdk = Sdk::open_with_transform(&db_path, Options::default(), backend(&root, true, false))
+        .unwrap();
+    let active = sdk.activate_keryx_receiver(&bind(&a)).await.unwrap();
+    assert_eq!(active.bundle_digest, a.artifact_digest);
+    assert!(
+        sdk.activate_keryx_receiver(&bind(&b))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("binding.bundle_digest")
+    );
+    assert_eq!(
+        sdk.inspect().await.unwrap().active,
+        vec![(
+            "fixture".into(),
+            "sample".into(),
+            active.plan_revision.clone()
+        )]
+    );
+    submit(&sdk, "embedded", json!({"name":" embedded "})).await;
+    drain_with_timeout(&sdk, Duration::from_secs(10)).await;
+    let deliveries = fixture.remote.requests.lock().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].2["module_revision"], "A");
+    assert_eq!(deliveries[0].2["plan_revision"], active.plan_revision);
+}

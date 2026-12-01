@@ -68,13 +68,13 @@ pub fn compile_yaml(yaml: &str) -> Result<IntegrationPlan, String> {
         .map_err(|_| "invalid docket YAML or unknown field".to_owned())?;
     compile(docket)
 }
+pub(crate) fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+}
 pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
-    fn id(s: &str) -> bool {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
-    }
     fn url(s: &str) -> bool {
         url::Url::parse(s).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https")
@@ -87,10 +87,10 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
     if docket.version != 1 {
         return Err("unsupported docket version".into());
     }
-    if !id(&docket.tenant) || !id(&docket.integration) {
+    if !valid_id(&docket.tenant) || !valid_id(&docket.integration) {
         return Err("invalid tenant/integration identifier".into());
     }
-    if !id(&docket.transform.entrypoint) || !id(&docket.transform.artifact_digest) {
+    if !valid_id(&docket.transform.entrypoint) || !valid_id(&docket.transform.artifact_digest) {
         return Err("invalid pinned transform reference".into());
     }
     if !docket.webhook && docket.poll.is_none() {
@@ -114,7 +114,7 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
         return Err("destination count must be 1..16".into());
     }
     for d in &docket.destinations {
-        if !id(&d.id) || !ids.insert(&d.id) || !url(&d.url) {
+        if !valid_id(&d.id) || !ids.insert(&d.id) || !url(&d.url) {
             return Err("invalid or duplicate destination".into());
         }
     }

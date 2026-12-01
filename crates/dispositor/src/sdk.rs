@@ -1,5 +1,5 @@
 use crate::{
-    IntegrationPlan,
+    IntegrationPlan, ReceiverCandidate, ReceiverCapabilities, WasmCapability,
     contracts::{
         ResolvedTransform, Transform, TransformFailure, TransformFailureKind, TransformInvocation,
         docket::{Docket, compile},
@@ -51,6 +51,18 @@ impl Default for Options {
 /// Both operations run on the SDK's bounded blocking executor.
 pub trait DurableTransform: Transform {
     fn verify(&self, reference: &ResolvedTransform) -> std::result::Result<(), TransformFailure>;
+
+    /// Opt-in to P01. Backends must verify the exact, reviewed digest-pinned
+    /// WASM closure and all its declared capability grants without invoking it.
+    fn verify_pinned_wasm(
+        &self,
+        _reference: &ResolvedTransform,
+    ) -> std::result::Result<Vec<WasmCapability>, TransformFailure> {
+        Err(TransformFailure {
+            kind: TransformFailureKind::CapabilityDenied,
+            message: "digest-pinned WASM backend required".into(),
+        })
+    }
 }
 
 pub(crate) fn transform_error(kind: TransformFailureKind) -> &'static str {
@@ -202,9 +214,68 @@ impl Sdk {
     pub async fn activate_single(&self, plan: &IntegrationPlan) -> Result<()> {
         self.activate_inner(plan, true).await
     }
+    /// Bind a compiled P01 receiver in an embedded SDK without touching other routes.
+    pub async fn activate_keryx_receiver(
+        &self,
+        candidate: &ReceiverCandidate,
+    ) -> Result<ReceiverCapabilities> {
+        self.activate_receiver_inner(candidate, false).await
+    }
+
+    /// The same binding gate, using the existing single-docket host semantics.
+    pub async fn activate_single_keryx_receiver(
+        &self,
+        candidate: &ReceiverCandidate,
+    ) -> Result<ReceiverCapabilities> {
+        self.activate_receiver_inner(candidate, true).await
+    }
+
+    async fn activate_receiver_inner(
+        &self,
+        candidate: &ReceiverCandidate,
+        exclusive: bool,
+    ) -> Result<ReceiverCapabilities> {
+        let _guard = self.intake.lock().await;
+        let modules = self
+            .verify_receiver_transform(candidate.plan().docket().transform.resolved())
+            .await?;
+        self.retain_active(candidate.plan(), exclusive)?;
+        self.reconcile().await?;
+        Ok(candidate.describe(modules))
+    }
+
+    async fn verify_receiver_transform(
+        &self,
+        reference: ResolvedTransform,
+    ) -> Result<Vec<WasmCapability>> {
+        let backend = self
+            .engine
+            .backend
+            .clone()
+            .ok_or_else(|| error("binding: digest-pinned Grapheme backend required"))?;
+        let permit = self
+            .engine
+            .blocking
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| error("binding: transform executor closed"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::receiver::verify_pinned_wasm(backend.as_ref(), &reference)
+        })
+        .await
+        .map_err(|_| error("binding: transform verification panicked"))?
+    }
+
     async fn activate_inner(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.validate_activation(plan).await?;
+        self.retain_active(plan, exclusive)?;
+        self.reconcile().await
+    }
+
+    fn retain_active(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
         let d = plan.docket();
         let revision = &plan.revision().0;
         let json = plan.canonical_json();
@@ -215,19 +286,34 @@ impl Sdk {
             }
             tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
             Ok(())
-        })?;
-        self.reconcile().await
+        })
     }
     /// Recover the last successfully activated docket after rejecting a startup
     /// declaration. Never resurrect a removed docket or infer a latest bundle.
     pub async fn resume_single(&self) -> Result<()> {
+        self.resume_single_inner(false).await
+    }
+
+    /// Resume a dedicated P01 host after rejecting its startup candidate.
+    pub async fn resume_single_keryx_receiver(&self) -> Result<()> {
+        self.resume_single_inner(true).await
+    }
+
+    async fn resume_single_inner(&self, keryx: bool) -> Result<()> {
         let _guard = self.intake.lock().await;
         let revisions = self.active_revisions()?;
         let [revision] = revisions.as_slice() else {
             return Err(error("exactly one retained active docket is required"));
         };
         let plan = self.engine.plan(revision)?;
-        self.validate_activation(&plan).await?;
+        if keryx {
+            crate::contracts::keryx::validate_receiver_plan(&plan)
+                .map_err(|e| error(e.to_string()))?;
+            self.verify_receiver_transform(plan.docket().transform.resolved())
+                .await?;
+        } else {
+            self.validate_activation(&plan).await?;
+        }
         self.reconcile().await
     }
     async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {

@@ -89,14 +89,14 @@ Source-grounded fixtures (adapted, with inert URLs/credentials): `examples/keryx
 
 `dispositor.keryx.v1` plan retains the typed docket, a CLR plugin declaration (`executable: false`), optional matrix settings, and ordered effective jobs. The `sha256:` revision hashes compact serde JSON of those versioned fields before adding the revision field. Comments, ordering of map entries and spelling of supported docket type case variants do not change the revision; changing retained values or ordered lists does. Time-dependent previews do not mutate it. The reader caps YAML at 256 KiB, and expansion caps at 4,096 candidate pairs and 16 MiB of compact expanded job JSON. Individual and aggregate preview expansions are bounded.
 
-`plugin_location` is a **declaration only**. There is no DLL loading, inferred entrypoint, DLL-to-WASM translation, or execution of these plans through M1. To execute later, map each declared plugin to an explicit trusted, immutable native or Grapheme/WASM binding and verify capabilities before creating a runtime plan. No unsupported kind should turn into a no-op or be dropped during that mapping.
+`plugin_location` is a **declaration only**. There is no DLL loading, inferred entrypoint, or DLL-to-WASM translation. [P01](p01-receiver.md) separately binds a small compiled receiver subset to M1 with an explicit, reviewed Grapheme/WASM binding. The declaration plan is still not itself executable; the compiler and its subcommands remain read-only.
 
 | Runtime slice | Work still needed |
 |---|---|
-| Capability negotiation / binding | Map compiled jobs to revision-pinned transforms and the Stasis ledger. Reject unsupported features by declaration path before activating anything. Preserve tuple identity, tenant isolation and replay. |
+| Capability negotiation / binding | Expand beyond the P01 single receiver subset. Preserve tuple identity, tenant isolation and replay when lowering additional capabilities. |
 | HTTP ingress and auth | Bind receiver routes, processing policy and rate limits; resolve environment references at runtime under policy; implement authentication and retry/dead-letter behavior separately. |
 | Scheduler and pagination | Choose schedule dialect/timezone semantics; register expanded jobs and enforce parallelism, delays and failure policy. Bind static and date templates at a stable scheduled instant for replay; implement page, cursor and link strategies with transport safety limits. |
 | Forwarding | Bind methods, headers, timeouts, retry/backoff and idempotency; then add opt-in Kafka, RabbitMQ, SFTP/database or other transport capabilities with their own admission checks. |
 | Telemetry | Map configured trace and metric policies to redacted runtime instrumentation. Never emit secrets or unreviewed headers. |
 
-M1 HTTP fixture, Stasis durability and Grapheme/WASM remain on the pre-existing executable dialect. This port adds no new transport, authentication, or plugin runtime feature.
+P01 lowers into the pre-existing M1 executable dialect. It adds no transport, authentication, or second plugin runtime.

@@ -2,7 +2,9 @@
 pub use dispositor_core as contracts;
 pub use dispositor_core::docket::{IntegrationPlan, compile_yaml};
 mod execution;
+mod receiver;
 mod sdk;
+pub use receiver::{ReceiverCandidate, ReceiverCapabilities, WasmCapability};
 pub use sdk::{DurableTransform, Inspection, JobInspection, NativeEcho, Options, Sdk};
 
 #[cfg(test)]
@@ -15,5 +17,21 @@ impl DurableTransform for dispositor_grapheme::GraphemeTransform {
         reference: &contracts::ResolvedTransform,
     ) -> Result<(), contracts::TransformFailure> {
         dispositor_grapheme::GraphemeTransform::verify(self, reference)
+    }
+
+    fn verify_pinned_wasm(
+        &self,
+        reference: &contracts::ResolvedTransform,
+    ) -> Result<Vec<WasmCapability>, contracts::TransformFailure> {
+        let manifest = dispositor_grapheme::GraphemeTransform::verify_pinned_wasm(self, reference)?;
+        Ok(manifest
+            .modules
+            .into_iter()
+            .map(|(module, spec)| WasmCapability {
+                module,
+                wasm_digest: spec.wasm_digest,
+                operations: spec.operations,
+            })
+            .collect())
     }
 }

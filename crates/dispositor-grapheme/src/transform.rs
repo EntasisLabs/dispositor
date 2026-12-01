@@ -148,6 +148,37 @@ impl GraphemeTransform {
     pub fn verify(&self, reference: &ResolvedTransform) -> Result<(), TransformFailure> {
         self.verify_trust(&self.store.verify(reference)?)
     }
+
+    /// P01 preflight is stricter than M1: no trusted-store wildcard and no
+    /// denied operations or empty WASM closure. Does not run guest code.
+    pub fn verify_pinned_wasm(
+        &self,
+        reference: &ResolvedTransform,
+    ) -> Result<BundleManifest, TransformFailure> {
+        if !matches!(self.policy, ModulePolicy::Pinned(_)) {
+            return Err(failure(
+                TransformFailureKind::CapabilityDenied,
+                "digest policy required",
+            ));
+        }
+        let bundle = self.store.load(reference)?;
+        bundle.verify_p01_artifact()?;
+        let manifest = bundle.manifest;
+        for (name, module) in &manifest.modules {
+            let grants = self.module_grants(&module.wasm_digest)?;
+            if !module
+                .operations
+                .iter()
+                .all(|op| grants.contains(&format!("{name}.{op}")))
+            {
+                return Err(failure(
+                    TransformFailureKind::CapabilityDenied,
+                    "declared module operation not granted",
+                ));
+            }
+        }
+        Ok(manifest)
+    }
 }
 
 impl Transform for GraphemeTransform {
