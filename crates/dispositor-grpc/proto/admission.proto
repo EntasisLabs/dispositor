@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package dispositor.admission.v1;
+
+service Receiver {
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+}
+
+message SubmitRequest {
+  // Stable across attempts; scoped to the listener's host-selected integration.
+  string event_key = 1;
+  string record_id = 2;
+  // Exactly one UTF-8 JSON value. Not used for selecting a route or a tenant.
+  bytes json_payload = 3;
+}
+
+message SubmitResponse {
+  // Stable SQLite/Stasis job identity, not workflow completion.
+  string admission_id = 1;
+  string event_key = 2;
+}

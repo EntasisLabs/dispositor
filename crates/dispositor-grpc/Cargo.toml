@@ -1,0 +1,32 @@
+[package]
+name = "dispositor-grpc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dispositor = { path = "../dispositor" }
+http = "1"
+http-body-util = "0.1"
+prost = "0.13"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.12.3"
+tower = { version = "0.5", features = ["util"] }
+
+[build-dependencies]
+prost-build = "=0.13.5"
+protoc-bin-vendored = "=3.2.0"
+tonic-build = "=0.12.3"
+
+[dev-dependencies]
+tempfile = "3"
+prost-types = "=0.13.5"
+rusqlite = "0.37"
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+
+[[example]]
+name = "grpc-loopback"
+path = "../../examples/transports/grpc/roundtrip.rs"

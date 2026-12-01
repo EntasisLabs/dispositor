@@ -1,0 +1,11 @@
+# Native SDK docket for synthetic loopback fixtures; no worker is started.
+version: 1
+tenant: synthetic
+integration: grpc-fixture
+transform:
+  entrypoint: echo
+  artifact_digest: fixture-a
+webhook: true
+destinations:
+  - id: unused-fixture-destination
+    url: http://127.0.0.1:9/unused
