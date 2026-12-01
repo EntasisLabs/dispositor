@@ -104,6 +104,11 @@ pub fn lower_matrix(plan: &Plan, bindings: &[MatrixBinding]) -> Result<MatrixCan
         ));
     }
     let scheduler = poller::checked_scheduler(d)?;
+    if scheduler.enrichment.is_some() {
+        return Err(SpecError(
+            "scheduler.enrichment: not supported with matrix execution".into(),
+        ));
+    }
     let last_delay = (plan.jobs().len() as u32 - 1) * policy.job_start_delay_ms;
     if last_delay > MAX_DELAY_MS {
         return Err(SpecError(

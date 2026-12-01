@@ -84,12 +84,45 @@ pub(crate) fn source_header(
     local_header(Path::new(&path), auth)
 }
 
+pub(crate) fn enrichment_grant_name(plan: &IntegrationPlan) -> Option<String> {
+    let d = plan.docket();
+    let child = plan.http_source()?.enrichment.as_ref()?;
+    let auth = child.authentication.as_ref()?;
+    let scope = [
+        d.tenant.as_str(),
+        d.integration.as_str(),
+        child.url.as_str(),
+        auth.scheme.name(),
+        auth.credential_ref.as_str(),
+    ];
+    let digest = Sha256::digest(serde_json::to_vec(&scope).expect("string tuple"));
+    Some(format!("DISPOSITOR_ENRICHMENT_FILE_{digest:X}"))
+}
+
+pub(crate) fn enrichment_header(
+    plan: &IntegrationPlan,
+    auth: &Authentication,
+) -> Option<(HeaderName, HeaderValue)> {
+    let path = std::env::var_os(enrichment_grant_name(plan)?)?;
+    local_header(Path::new(&path), auth)
+}
+
 pub(crate) fn verify_source(plan: &IntegrationPlan) -> Result<()> {
     if let Some(auth) = plan.http_source().and_then(|p| p.authentication.as_ref())
         && source_header(plan, auth).is_none()
     {
         return Err(error(
             "scheduler.server.authentication.secret_env: no usable approved local credential",
+        ));
+    }
+    if let Some(auth) = plan
+        .http_source()
+        .and_then(|p| p.enrichment.as_ref())
+        .and_then(|p| p.authentication.as_ref())
+        && enrichment_header(plan, auth).is_none()
+    {
+        return Err(error(
+            "scheduler.enrichment.authentication.credential_ref: no usable approved local credential",
         ));
     }
     Ok(())

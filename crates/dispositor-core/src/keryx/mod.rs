@@ -82,6 +82,15 @@ pub fn read_yaml(yaml: &str) -> Result<Docket, SpecError> {
                 .into(),
         ));
     }
+    if let Some(enrichment) = value.get("scheduler").and_then(|s| s.get("enrichment"))
+        && !enrichment.is_null()
+        && serde_yaml::from_value::<crate::docket::http_source::Enrichment>(enrichment.clone())
+            .is_err()
+    {
+        return Err(SpecError(
+            "scheduler.enrichment: expected a child GET policy with supported fields".into(),
+        ));
+    }
     serde_yaml::from_str(yaml).map_err(yaml_error)
 }
 

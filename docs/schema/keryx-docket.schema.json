@@ -56,6 +56,22 @@
       ],
       "type": "object"
     },
+    "Authentication2": {
+      "additionalProperties": false,
+      "properties": {
+        "credential_ref": {
+          "type": "string"
+        },
+        "scheme": {
+          "$ref": "#/definitions/Scheme"
+        }
+      },
+      "required": [
+        "credential_ref",
+        "scheme"
+      ],
+      "type": "object"
+    },
     "DateVariable": {
       "additionalProperties": false,
       "properties": {
@@ -345,6 +361,35 @@
       },
       "required": [
         "endpoint_id"
+      ],
+      "type": "object"
+    },
+    "Enrichment": {
+      "additionalProperties": false,
+      "description": "One optional child GET per item. The guest supplies only its `id` query value.",
+      "properties": {
+        "authentication": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Authentication2"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_seconds": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
       ],
       "type": "object"
     },
@@ -772,6 +817,16 @@
             "null"
           ]
         },
+        "enrichment": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Enrichment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "pagination": {
           "anyOf": [
             {
@@ -816,6 +871,13 @@
         "cron_expression"
       ],
       "type": "object"
+    },
+    "Scheme": {
+      "enum": [
+        "api_key",
+        "bearer"
+      ],
+      "type": "string"
     },
     "Server": {
       "additionalProperties": false,

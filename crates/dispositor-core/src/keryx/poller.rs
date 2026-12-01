@@ -112,7 +112,7 @@ pub fn lower_poller(
     else {
         return Err(invalid("scheduler", "expected compiled poll ingress"));
     };
-    lower_job(
+    let lowered = lower_job(
         job,
         pagination.as_deref(),
         address_template.clone(),
@@ -120,7 +120,14 @@ pub fn lower_poller(
         name.clone(),
         binding,
         scheduler.date_window.as_ref(),
-    )
+    )?;
+    if let Some(enrichment) = &scheduler.enrichment {
+        let mut source = lowered.http_source().expect("lowered HTTP source").clone();
+        source.enrichment = Some(enrichment.clone());
+        lowered.with_http_source(source).map_err(SpecError)
+    } else {
+        Ok(lowered)
+    }
 }
 
 pub(super) fn checked_scheduler(d: &Docket) -> Result<&Scheduler, SpecError> {
@@ -134,6 +141,7 @@ pub(super) fn checked_scheduler(d: &Docket) -> Result<&Scheduler, SpecError> {
         server: _,
         pagination: _,
         date_window: _,
+        enrichment: _,
         timezone,
         timeout_seconds,
         enabled,
@@ -240,6 +248,7 @@ pub(super) fn lower_job(
             authentication,
             pagination,
             date_window: date_window.cloned(),
+            enrichment: None,
         })
     })
     .and_then(|p| p.with_http_forwarding(policies))
@@ -453,6 +462,39 @@ pub fn validate_poller_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
             return Err(invalid(
                 "scheduler.server.address",
                 "date-window source URL exceeds 2048 bytes",
+            ));
+        }
+    }
+    if let Some(child) = &source.enrichment {
+        if source.pagination.is_some()
+            || source.date_window.is_some()
+            || plan.matrix_pair().is_some()
+        {
+            return Err(invalid(
+                "scheduler.enrichment",
+                "requires a single poller without pagination or a date window",
+            ));
+        }
+        if child.url.len() > 2048 || !local_http_url(&child.url) {
+            return Err(invalid(
+                "scheduler.enrichment.url",
+                "expected literal loopback HTTP URL <=2048 bytes without templates, credentials, query or fragment",
+            ));
+        }
+        if !(1..=25).contains(&child.timeout_seconds) {
+            return Err(invalid(
+                "scheduler.enrichment.timeout_seconds",
+                "expected 1..=25 seconds",
+            ));
+        }
+        if child
+            .authentication
+            .as_ref()
+            .is_some_and(|a| !docket::valid_id(&a.credential_ref))
+        {
+            return Err(invalid(
+                "scheduler.enrichment.authentication.credential_ref",
+                "expected opaque local reference identifier",
             ));
         }
     }

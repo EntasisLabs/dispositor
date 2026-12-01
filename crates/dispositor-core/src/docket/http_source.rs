@@ -13,6 +13,22 @@ pub struct HttpSourcePolicy {
     pub pagination: Option<Pagination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_window: Option<DateWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrichment: Option<Enrichment>,
+}
+
+/// One optional child GET per item. The guest supplies only its `id` query value.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Enrichment {
+    pub url: String,
+    #[serde(default = "child_timeout")]
+    pub timeout_seconds: u32,
+    pub authentication: Option<Authentication>,
+}
+
+fn child_timeout() -> u32 {
+    10
 }
 
 /// An executable subset, not arbitrary upstream strategy option bags.

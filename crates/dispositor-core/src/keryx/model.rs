@@ -125,6 +125,8 @@ model!(Scheduler {
     /// Dispositor-native executable lookback, not upstream date_variables.
     #[serde(skip_serializing_if = "Option::is_none")]
     date_window: Option<crate::docket::http_source::DateWindow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enrichment: Option<crate::docket::http_source::Enrichment>,
     timezone: Option<String>,
     timeout_seconds: Option<u32>,
     enabled: Option<bool>,

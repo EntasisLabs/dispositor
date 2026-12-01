@@ -407,3 +407,6 @@ async fn embedded_compiled_receiver_uses_the_same_pinned_activation_gate() {
 
 #[path = "p08.rs"]
 mod p08;
+
+#[path = "p09.rs"]
+mod p09;

@@ -1,0 +1,17 @@
+# Dispositor-native opt-in; pair with a reviewed version-1 binding.
+name: sample
+version: 1.0.0
+type: poller
+plugin_location: inert.dll
+scheduler:
+  cron_expression: '* * * * *'
+  server:
+    name: fixture
+    address: http://127.0.0.1:8090/source
+  enrichment:
+    url: http://127.0.0.1:8090/child
+    timeout_seconds: 10
+forwarding:
+  destinations:
+    - {name: first, type: http, url: 'http://127.0.0.1:8090/first'}
+    - {name: second, type: http, url: 'http://127.0.0.1:8090/second'}

@@ -1,7 +1,8 @@
+mod enrichment;
+
 use crate::{
     contracts::{
-        DeliveryOutcome, PlanRevision, ResolvedTransform, Transform, TransformFailureKind,
-        TransformInvocation,
+        DeliveryOutcome, ResolvedTransform, Transform, TransformFailureKind, TransformInvocation,
     },
     pagination,
     sdk::{DurableTransform, Options, key, schedule_id, transform_error},
@@ -69,6 +70,11 @@ pub(crate) enum Work {
         record_id: String,
         payload: Value,
     },
+    Enrichment {
+        revision: String,
+        item: enrichment::Item,
+        step: enrichment::Step,
+    },
     Delivery {
         revision: String,
         run: String,
@@ -108,6 +114,7 @@ impl Work {
             | Self::MatrixStart { revision }
             | Self::Page { revision, .. }
             | Self::Record { revision, .. }
+            | Self::Enrichment { revision, .. }
             | Self::Delivery { revision, .. } => revision,
         }
     }
@@ -117,6 +124,7 @@ impl Work {
             Self::MatrixStart { .. } => "matrix_start",
             Self::Page { .. } => "page",
             Self::Record { .. } => "record",
+            Self::Enrichment { step, .. } => step.kind(),
             Self::Delivery { .. } => "delivery",
         }
     }
@@ -170,14 +178,17 @@ fn retry(s: &str) -> JobConsumeError {
 }
 
 impl Engine {
-    async fn body(&self, mut response: reqwest::Response) -> JobResult<Vec<u8>> {
+    async fn body(&self, response: reqwest::Response) -> JobResult<Vec<u8>> {
+        Self::bounded_body(response, self.options.max_body_bytes).await
+    }
+    async fn bounded_body(mut response: reqwest::Response, limit: usize) -> JobResult<Vec<u8>> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| retry("HTTP body read failed"))?
         {
-            if bytes.len() + chunk.len() > self.options.max_body_bytes {
+            if chunk.len() > limit - bytes.len() {
                 return Err(fatal("HTTP body exceeds configured limit"));
             }
             bytes.extend_from_slice(&chunk);
@@ -286,6 +297,107 @@ impl Engine {
     }
 }
 impl Engine {
+    async fn transform_record(
+        &self,
+        plan: &crate::IntegrationPlan,
+        record_id: &str,
+        payload: Value,
+    ) -> JobResult<Value> {
+        let engine = self;
+        let d = plan.docket();
+        let revision = plan.revision();
+        let reference = d.transform.resolved();
+        let transform: Arc<dyn Transform> = if let Some(backend) = &engine.backend {
+            backend.clone()
+        } else {
+            engine
+                .transforms
+                .read()
+                .map_err(|_| fatal("transform registry unavailable"))?
+                .get(&reference)
+                .cloned()
+                .ok_or_else(|| fatal("missing exact transform revision"))?
+        };
+        let invocation = TransformInvocation {
+            tenant: d.tenant.clone(),
+            integration: d.integration.clone(),
+            revision: revision.clone(),
+            record_id: record_id.to_owned(),
+            transform: reference,
+            payload,
+        };
+        let permit = engine
+            .blocking
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| fatal("transform executor closed"))?;
+        // Permit belongs to the blocking call even if its awaiting future is canceled.
+        let output = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            transform.invoke(invocation)
+        })
+        .await
+        .map_err(|_| fatal("transform panicked"))?
+        .map_err(|failure| {
+            let message = transform_error(failure.kind);
+            match failure.kind {
+                TransformFailureKind::Retryable => retry(message),
+                _ => fatal(message),
+            }
+        })?;
+        if serde_json::to_vec(&output)
+            .map_err(|_| fatal("invalid transform output"))?
+            .len()
+            > engine.options.max_body_bytes
+        {
+            return Err(fatal("transform output exceeds limit"));
+        }
+        Ok(output)
+    }
+
+    async fn stage_deliveries(
+        &self,
+        ctx: &JobContext,
+        plan: &crate::IntegrationPlan,
+        run: &str,
+        record_id: &str,
+        output: &Value,
+    ) -> JobResult<()> {
+        let engine = self;
+        let d = plan.docket();
+        let revision = plan.revision().0.as_str();
+        for destination in &d.destinations {
+            let identity = key(&[
+                "delivery",
+                &d.tenant,
+                &d.integration,
+                revision,
+                run,
+                record_id,
+                &destination.id,
+            ]);
+            engine
+                .stage(
+                    ctx,
+                    identity.clone(),
+                    Work::Delivery {
+                        revision: revision.to_owned(),
+                        run: run.to_owned(),
+                        record_id: record_id.to_owned(),
+                        destination: destination.id.clone(),
+                        output: output.clone(),
+                        idempotency_key: identity,
+                    },
+                    run,
+                    plan.http_forwarding(&destination.id)
+                        .and_then(|p| p.retry.as_ref()),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn execute(&self, work: Work, ctx: JobContext) -> JobResult<Value> {
         let engine = self;
         let plan = engine
@@ -534,20 +646,25 @@ impl Engine {
                 let count = records.len();
                 for r in records {
                     let id = key(&["record", &revision, &run, &r.id]);
-                    engine
-                        .stage(
-                            &ctx,
-                            id,
-                            Work::Record {
-                                revision: revision.clone(),
+                    let work = if source.is_some_and(|s| s.enrichment.is_some()) {
+                        engine.check_enrichment_object(&r.payload)?;
+                        Work::Enrichment {
+                            revision: revision.clone(),
+                            item: enrichment::Item {
                                 run: run.clone(),
                                 record_id: r.id,
-                                payload: r.payload,
                             },
-                            &run,
-                            None,
-                        )
-                        .await?;
+                            step: enrichment::Step::Decide { record: r.payload },
+                        }
+                    } else {
+                        Work::Record {
+                            revision: revision.clone(),
+                            run: run.clone(),
+                            record_id: r.id,
+                            payload: r.payload,
+                        }
+                    };
+                    engine.stage(&ctx, id, work, &run, None).await?;
                 }
                 if has_next {
                     let id = match &next_cursor {
@@ -578,87 +695,19 @@ impl Engine {
                 Ok(json!({"stage":"page","records_admitted":count,"page":page}))
             }
             Work::Record {
-                revision,
+                revision: _,
                 run,
                 record_id,
                 payload,
             } => {
-                let reference = d.transform.resolved();
-                let transform: Arc<dyn Transform> = if let Some(backend) = &engine.backend {
-                    backend.clone()
-                } else {
-                    engine
-                        .transforms
-                        .read()
-                        .map_err(|_| fatal("transform registry unavailable"))?
-                        .get(&reference)
-                        .cloned()
-                        .ok_or_else(|| fatal("missing exact transform revision"))?
-                };
-                let invocation = TransformInvocation {
-                    tenant: d.tenant.clone(),
-                    integration: d.integration.clone(),
-                    revision: PlanRevision(revision.clone()),
-                    record_id: record_id.clone(),
-                    transform: reference,
-                    payload,
-                };
-                let permit = engine
-                    .blocking
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| fatal("transform executor closed"))?;
-                // Permit belongs to the blocking call even if its awaiting future is canceled.
-                let output = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    transform.invoke(invocation)
-                })
-                .await
-                .map_err(|_| fatal("transform panicked"))?
-                .map_err(|failure| {
-                    let message = transform_error(failure.kind);
-                    match failure.kind {
-                        TransformFailureKind::Retryable => retry(message),
-                        _ => fatal(message),
-                    }
-                })?;
-                if serde_json::to_vec(&output)
-                    .map_err(|_| fatal("invalid transform output"))?
-                    .len()
-                    > engine.options.max_body_bytes
-                {
-                    return Err(fatal("transform output exceeds limit"));
-                }
-                for destination in &d.destinations {
-                    let identity = key(&[
-                        "delivery",
-                        &d.tenant,
-                        &d.integration,
-                        &revision,
-                        &run,
-                        &record_id,
-                        &destination.id,
-                    ]);
-                    engine
-                        .stage(
-                            &ctx,
-                            identity.clone(),
-                            Work::Delivery {
-                                revision: revision.clone(),
-                                run: run.clone(),
-                                record_id: record_id.clone(),
-                                destination: destination.id.clone(),
-                                output: output.clone(),
-                                idempotency_key: identity,
-                            },
-                            &run,
-                            plan.http_forwarding(&destination.id)
-                                .and_then(|p| p.retry.as_ref()),
-                        )
-                        .await?;
-                }
+                let output = engine.transform_record(&plan, &record_id, payload).await?;
+                engine
+                    .stage_deliveries(&ctx, &plan, &run, &record_id, &output)
+                    .await?;
                 Ok(json!({"stage":"record","deliveries_admitted":d.destinations.len()}))
+            }
+            Work::Enrichment { item, step, .. } => {
+                engine.execute_enrichment(&ctx, &plan, item, step).await
             }
             Work::Delivery {
                 run,
