@@ -43,6 +43,7 @@ pub(super) fn candidate(text: &str) -> io::Result<ReceiverCandidate> {
 pub(super) fn ready_candidate(text: &str) -> io::Result<ReceiverCandidate> {
     let candidate = candidate(text)?;
     super::p03::verify_credentials(candidate.plan())?;
+    Sdk::verify_egress_credentials(candidate.plan()).map_err(io::Error::other)?;
     Ok(candidate)
 }
 

@@ -63,7 +63,11 @@ impl ReceiverCandidate {
             plan_revision: self.plan.revision().0.clone(),
             ingress: "http_json_webhook",
             acknowledgment: "stasis_durable_admission",
-            delivery: "loopback_http_post",
+            delivery: if self.plan.has_http_forwarding() {
+                "loopback_http_forwarding"
+            } else {
+                "loopback_http_post"
+            },
             entrypoint: reference.entrypoint,
             bundle_digest: reference.artifact_digest,
             modules,

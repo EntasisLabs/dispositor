@@ -5,6 +5,7 @@ use crate::{
     },
     sdk::{DurableTransform, Options, key, transform_error},
 };
+use dispositor_core::docket::http_forwarding::{Method, Retry, Scheme};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stasis::{
@@ -13,7 +14,10 @@ use stasis::{
         sqlite_runtime::SqliteRuntime,
         typed_job::{JobConsumer, encode_typed_payload},
     },
-    domain::runtime::{job::NewJob, typed_contract::StasisJob},
+    domain::runtime::{
+        job::{BackoffPolicy, NewJob},
+        typed_contract::StasisJob,
+    },
     ports::outbound::runtime::job_store::JobStore,
 };
 use std::{
@@ -112,7 +116,14 @@ impl Engine {
         }
         Ok(bytes)
     }
-    async fn stage(&self, ctx: &JobContext, id: String, work: Work, run: &str) -> JobResult<()> {
+    async fn stage(
+        &self,
+        ctx: &JobContext,
+        id: String,
+        work: Work,
+        run: &str,
+        retry: Option<&Retry>,
+    ) -> JobResult<()> {
         // Child identity represents logical work, independent of execution attempts.
         let grant = ctx
             .execution_grant
@@ -128,7 +139,7 @@ impl Engine {
                     job_type: Work::NAME.into(),
                     payload_ref: encode_typed_payload(&work)?,
                     priority: 100,
-                    max_attempts: 3,
+                    max_attempts: retry.map_or(3, |r| r.max_attempts),
                     idempotency_key: id,
                     correlation_id: run.into(),
                     causation_id: ctx.job_id.clone(),
@@ -136,7 +147,10 @@ impl Engine {
                     input_provenance: None,
                     placement: Default::default(),
                     scheduled_at: ctx.now(),
-                    backoff_policy: Default::default(),
+                    backoff_policy: retry.map_or_else(BackoffPolicy::default, |r| BackoffPolicy {
+                        base_delay_seconds: i64::from(r.initial_delay_seconds),
+                        max_delay_seconds: i64::from(r.max_delay_seconds),
+                    }),
                 }
                 .into_job(),
             )
@@ -227,6 +241,7 @@ impl Engine {
                                 payload: r.payload,
                             },
                             &run,
+                            None,
                         )
                         .await?;
                 }
@@ -242,6 +257,7 @@ impl Engine {
                                 page: page + 1,
                             },
                             &run,
+                            None,
                         )
                         .await?;
                 }
@@ -324,12 +340,15 @@ impl Engine {
                                 idempotency_key: identity,
                             },
                             &run,
+                            plan.http_forwarding(&destination.id)
+                                .and_then(|p| p.retry.as_ref()),
                         )
                         .await?;
                 }
                 Ok(json!({"stage":"record","deliveries_admitted":d.destinations.len()}))
             }
             Work::Delivery {
+                run,
                 destination,
                 output,
                 idempotency_key,
@@ -354,21 +373,60 @@ impl Engine {
                 } else {
                     &engine.client
                 };
-                let outcome = match client
-                    .post(url)
+                let policy = plan.http_forwarding(&dest.id);
+                let retry_delivery = |message: &str| {
+                    if policy.is_some_and(|p| p.retry.is_some()) {
+                        JobConsumeError::retry(message)
+                    } else {
+                        retry(message)
+                    }
+                };
+                let method = match policy.map_or(Method::Post, |p| p.method) {
+                    Method::Post => reqwest::Method::POST,
+                    Method::Put => reqwest::Method::PUT,
+                    Method::Patch => reqwest::Method::PATCH,
+                };
+                let mut request = client
+                    .request(method, url)
                     .header("Idempotency-Key", &idempotency_key)
-                    .json(&output)
-                    .send()
-                    .await
-                {
+                    .header("X-Correlation-Id", &run)
+                    .json(&output);
+                let auth = policy.and_then(|p| p.authentication.as_ref());
+                if let Some(policy) = policy {
+                    for (name, value) in &policy.headers {
+                        request = request.header(name, value);
+                    }
+                    if let Some(seconds) = policy.timeout_seconds {
+                        request = request.timeout(Duration::from_secs(seconds.into()));
+                    }
+                }
+                if let Some(auth) = auth {
+                    let (name, value) = crate::forwarding::credential_header(&plan, dest, auth)
+                        .ok_or_else(|| {
+                            retry_delivery("delivery pre-send credential unavailable")
+                        })?;
+                    request = request.header(name, value);
+                }
+                let request = request
+                    .build()
+                    .map_err(|_| fatal("delivery pre-send request invalid"))?;
+                // No authentication challenge replay or follow-up send occurs
+                // inside this attempt. A bearer 401 makes the next Stasis
+                // attempt re-read the approved file, using the same delivery key.
+                let outcome = match client.execute(request).await {
                     Ok(response) if response.status().is_success() => DeliveryOutcome::Confirmed,
                     Ok(response)
                         if response.status().is_server_error()
-                            || matches!(response.status().as_u16(), 408 | 429) =>
+                            || matches!(response.status().as_u16(), 408 | 429)
+                            || (response.status().as_u16() == 401
+                                && auth.is_some_and(|a| a.scheme == Scheme::Bearer)) =>
                     {
                         DeliveryOutcome::RetryableRejection
                     }
                     Ok(_) => DeliveryOutcome::PermanentRejection,
+                    Err(e) if e.is_connect() => {
+                        return Err(retry_delivery("delivery pre-send connection failed"));
+                    }
                     Err(_) => DeliveryOutcome::Unknown,
                 };
                 match outcome {
@@ -376,12 +434,12 @@ impl Engine {
                         json!({"stage":"delivery","outcome":"confirmed","destination":destination}),
                     ),
                     DeliveryOutcome::RetryableRejection => {
-                        Err(retry("delivery retryable rejection"))
+                        Err(retry_delivery("delivery retryable rejection"))
                     }
                     DeliveryOutcome::PermanentRejection => {
                         Err(fatal("delivery permanent rejection"))
                     }
-                    DeliveryOutcome::Unknown => Err(retry(
+                    DeliveryOutcome::Unknown => Err(retry_delivery(
                         "delivery unknown outcome; remote acceptance possible",
                     )),
                 }

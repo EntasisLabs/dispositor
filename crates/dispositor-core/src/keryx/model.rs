@@ -182,8 +182,24 @@ model!(Destination {
     #[serde(default = "thirty")]
     timeout_seconds: u32,
     retry_policy: Option<RetryPolicy>,
+    // Dispositor-native fixture extension, not an upstream destination field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authentication: Option<DestinationAuthentication>,
     routing_key: Option<String>,
     persistent: Option<bool>,
+});
+model!(DestinationAuthentication {
+    #[serde(rename = "type")]
+    kind: String,
+    credential_ref: Option<String>,
+    header: Option<String>,
+    // Recognized only to reject these at a precise, redacted declaration path.
+    secret_env: Option<String>,
+    token: Option<String>,
+    token_url: Option<String>,
+    client_id_env: Option<String>,
+    client_secret_env: Option<String>,
+    scope: Option<String>,
 });
 model!(RetryPolicy {
     #[serde(default = "three")]

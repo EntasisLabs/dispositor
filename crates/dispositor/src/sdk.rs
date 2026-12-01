@@ -197,6 +197,7 @@ impl Sdk {
             .map_err(|_| error("HTTP client initialization failed"))?;
         let direct_client = http()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| error("direct HTTP client initialization failed"))?;
         let concurrency = options.concurrency;
@@ -267,12 +268,18 @@ impl Sdk {
         self.activate_receiver_inner(candidate, true).await
     }
 
+    /// Validate local egress grants without opening or mutating the ledger.
+    pub fn verify_egress_credentials(plan: &IntegrationPlan) -> Result<()> {
+        crate::forwarding::verify_credentials(plan)
+    }
+
     async fn activate_receiver_inner(
         &self,
         candidate: &ReceiverCandidate,
         exclusive: bool,
     ) -> Result<ReceiverCapabilities> {
         let _guard = self.intake.lock().await;
+        Self::verify_egress_credentials(candidate.plan())?;
         let modules = self
             .verify_receiver_transform(candidate.plan().docket().transform.resolved())
             .await?;
@@ -355,9 +362,9 @@ impl Sdk {
         Ok(plan)
     }
     async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
-        if plan.http_receiver().is_some() {
+        if plan.http_receiver().is_some() || plan.has_http_forwarding() {
             return Err(error(
-                "receiver policy requires the compiled receiver activation path",
+                "receiver or forwarding policy requires the compiled receiver activation path",
             ));
         }
         self.verify_transform(plan.docket().transform.resolved())

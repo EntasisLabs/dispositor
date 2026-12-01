@@ -654,21 +654,17 @@ async fn bounded_intake_and_rejected_activation_leave_prior_live() {
     drain(&sdk).await;
 }
 #[tokio::test]
-async fn transport_permanent_rejection_deadletters_unknown_outcome_retries_boundedly() {
-    for (unknown, expected_calls, error) in [
+async fn transport_permanent_rejection_deadletters_presend_failure_retries_boundedly() {
+    for (unreachable, expected_calls, error) in [
         (false, 1, "delivery permanent rejection"),
-        (
-            true,
-            0,
-            "delivery unknown outcome; remote acceptance possible",
-        ),
+        (true, 0, "delivery pre-send connection failed"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let remote = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/reject", listener.local_addr().unwrap());
         let calls = remote.clone();
-        let task = if unknown {
+        let task = if unreachable {
             drop(listener);
             None
         } else {
@@ -715,7 +711,7 @@ async fn transport_permanent_rejection_deadletters_unknown_outcome_retries_bound
                 .find(|j| j.kind.as_deref() == Some("delivery") && j.state == "DeadLetter")
             {
                 assert_eq!(delivery.error.as_deref(), Some(error));
-                assert_eq!(delivery.completed_attempts, if unknown { 3 } else { 1 });
+                assert_eq!(delivery.completed_attempts, if unreachable { 3 } else { 1 });
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline);

@@ -89,6 +89,16 @@
     "Destination": {
       "additionalProperties": false,
       "properties": {
+        "authentication": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DestinationAuthentication"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "bootstrap_servers": {
           "type": [
             "string",
@@ -191,6 +201,66 @@
       },
       "required": [
         "name",
+        "type"
+      ],
+      "type": "object"
+    },
+    "DestinationAuthentication": {
+      "additionalProperties": false,
+      "properties": {
+        "client_id_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_secret_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credential_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
         "type"
       ],
       "type": "object"

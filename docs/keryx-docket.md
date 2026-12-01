@@ -100,3 +100,5 @@ Source-grounded fixtures (adapted, with inert URLs/credentials): `examples/keryx
 | Telemetry | Map configured trace and metric policies to redacted runtime instrumentation. Never emit secrets or unreviewed headers. |
 
 P01 lowers into the pre-existing M1 executable dialect. It adds no transport, authentication, or second plugin runtime.
+
+The [P04 compiled HTTP forwarding profile](p04-http-forwarding.md) defines a narrow executable subset and a Dispositor-native destination `authentication` reference (not KeryxFlux egress auth). The declaration compiler does not resolve egress grants.

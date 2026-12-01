@@ -1,4 +1,5 @@
 //! KeryxFlux declaration reader and compiler, separate from the M1 runtime dialect.
+mod forwarding;
 mod model;
 mod paging;
 mod receiver;

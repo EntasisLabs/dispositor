@@ -2,6 +2,7 @@
 pub use dispositor_core as contracts;
 pub use dispositor_core::docket::{IntegrationPlan, compile_yaml};
 mod execution;
+mod forwarding;
 mod receiver;
 mod sdk;
 pub use receiver::{ReceiverCandidate, ReceiverCapabilities, WasmCapability};

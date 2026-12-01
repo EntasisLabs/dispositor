@@ -132,6 +132,7 @@ fn forwarding(f: &Forwarding, path: &str) -> Result<(), SpecError> {
             &path,
             "duplicate destination name ignoring case",
         )?;
+        super::forwarding::check_credential_fields(d, &path)?;
         port(d.port, &format!("{path}.port"))?;
         require(
             d.timeout_seconds > 0,
@@ -150,7 +151,7 @@ fn forwarding(f: &Forwarding, path: &str) -> Result<(), SpecError> {
             )?;
             require(
                 r.initial_delay_seconds <= r.max_delay_seconds,
-                &format!("{path}.retry_policy"),
+                &format!("{path}.retry_policy.max_delay_seconds"),
                 "initial delay exceeds maximum",
             )?;
             text(

@@ -1,10 +1,9 @@
-//! P01/P03 lowering only. No I/O and no interpretation of the CLR path.
-use super::{
-    Authentication, Destination, Docket, DocketType, Forwarding, Ingress, Plan, Receiver, SpecError,
-};
+//! Compiled fixture receiver and forwarding policy lowering. No I/O and no interpretation of the CLR path.
+use super::{Authentication, Docket, DocketType, Forwarding, Ingress, Plan, Receiver, SpecError};
 use crate::docket::http_receiver::{ApiKey, HttpReceiverPolicy, Processing, Rate};
-use crate::docket::{self, HttpDestination, IntegrationPlan, TransformRef};
+use crate::docket::{self, IntegrationPlan, TransformRef};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use url::{Host, Url};
 
 /// Operator-supplied binding, independent of the imported CLR declaration.
@@ -92,67 +91,21 @@ pub fn lower_receiver(
         queue => "receiver.queue", consumer => "receiver.consumer");
 
     let Forwarding { destinations } = &job.forwarding;
-    let [destination] = destinations.as_slice() else {
+    if !(1..=16).contains(&destinations.len()) {
         return Err(invalid(
             "forwarding.destinations",
-            "expected exactly one destination",
-        ));
-    };
-    let Destination {
-        name: destination_id,
-        kind,
-        url,
-        method,
-        headers,
-        bootstrap_servers,
-        connection_env,
-        exchange,
-        topic,
-        partition_key,
-        host,
-        port,
-        timeout_seconds,
-        retry_policy,
-        routing_key,
-        persistent,
-    } = destination;
-    if !docket::valid_id(destination_id) {
-        return Err(invalid(
-            "forwarding.destinations[0].name",
-            "invalid M1 destination identifier",
+            "expected 1..=16 destinations",
         ));
     }
-    if kind != "http" {
-        return Err(invalid("forwarding.destinations[0].type", "expected http"));
+    let mut lowered_destinations = Vec::with_capacity(destinations.len());
+    let mut forwarding = BTreeMap::new();
+    for (index, destination) in destinations.iter().enumerate() {
+        let (destination, policy) = super::forwarding::lower(index, destination)?;
+        if policy != Default::default() {
+            forwarding.insert(destination.id.clone(), policy);
+        }
+        lowered_destinations.push(destination);
     }
-    if method.as_deref().is_some_and(|verb| verb != "POST") {
-        return Err(invalid(
-            "forwarding.destinations[0].method",
-            "only POST is supported",
-        ));
-    }
-    if *timeout_seconds != 30 {
-        return Err(invalid(
-            "forwarding.destinations[0].timeout_seconds",
-            "custom timeout not supported",
-        ));
-    }
-    absent!(headers => "forwarding.destinations[0].headers",
-        bootstrap_servers => "forwarding.destinations[0].bootstrap_servers",
-        connection_env => "forwarding.destinations[0].connection_env",
-        exchange => "forwarding.destinations[0].exchange", topic => "forwarding.destinations[0].topic",
-        partition_key => "forwarding.destinations[0].partition_key", host => "forwarding.destinations[0].host",
-        port => "forwarding.destinations[0].port", retry_policy => "forwarding.destinations[0].retry_policy",
-        routing_key => "forwarding.destinations[0].routing_key", persistent => "forwarding.destinations[0].persistent");
-    let url = url
-        .as_deref()
-        .filter(|url| local_http_url(url))
-        .ok_or_else(|| {
-            invalid(
-                "forwarding.destinations[0].url",
-                "expected literal loopback HTTP URL without credentials, query or fragment",
-            )
-        })?;
 
     let binding =
         binding.ok_or_else(|| invalid("binding", "explicit Grapheme binding required"))?;
@@ -201,13 +154,11 @@ pub fn lower_receiver(
         },
         poll: None,
         webhook: true,
-        destinations: vec![HttpDestination {
-            id: destination_id.clone(),
-            url: url.to_owned(),
-        }],
+        destinations: lowered_destinations,
     })
-    .map_err(|_| invalid("receiver", "invalid lowered M1 plan"))?;
-    validate_receiver_plan(&lowered)?;
+    .map_err(|_| invalid("receiver", "invalid lowered M1 plan"))?
+    .with_http_forwarding(forwarding)
+    .map_err(SpecError)?;
     if authentication.is_none() && rate_limiting.is_none() && processing.is_none() {
         return Ok(lowered);
     }
@@ -291,17 +242,31 @@ pub fn lower_receiver(
 /// The dedicated host must keep its own database; this is not provenance.
 pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
     let d = plan.docket();
-    if !d.webhook || d.poll.is_some() || d.destinations.len() != 1 {
+    if !d.webhook || d.poll.is_some() {
         return Err(invalid(
             "receiver",
-            "expected a single M1 webhook without polling",
+            "expected an M1 webhook without polling",
         ));
     }
-    if !local_http_url(&d.destinations[0].url) {
+    if !(1..=16).contains(&d.destinations.len()) {
         return Err(invalid(
-            "forwarding.destinations[0].url",
-            "expected literal loopback HTTP URL",
+            "forwarding.destinations",
+            "expected 1..=16 destinations",
         ));
+    }
+    for (i, destination) in d.destinations.iter().enumerate() {
+        let path = format!("forwarding.destinations[{i}]");
+        if !local_http_url(&destination.url) {
+            return Err(invalid(
+                &format!("{path}.url"),
+                "expected literal loopback HTTP URL",
+            ));
+        }
+        if let Some(policy) = plan.http_forwarding(&destination.id) {
+            policy
+                .validate()
+                .map_err(|(field, reason)| invalid(&format!("{path}.{field}"), reason))?;
+        }
     }
     if [d.tenant.as_str(), d.integration.as_str()]
         .iter()
@@ -315,7 +280,7 @@ pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
     Ok(())
 }
 
-fn local_http_url(raw: &str) -> bool {
+pub(super) fn local_http_url(raw: &str) -> bool {
     raw.starts_with("http://")
         && !raw
             .chars()
@@ -389,7 +354,7 @@ mod tests {
                 "receiver.type",
             ),
             (
-                YAML.replace("method: POST", "method: PUT"),
+                YAML.replace("method: POST", "method: CONNECT"),
                 "forwarding.destinations[0].method",
             ),
             (
@@ -397,11 +362,11 @@ mod tests {
                 "forwarding.destinations[0].headers",
             ),
             (
-                YAML.replace("method: POST", "retry_policy: {}"),
-                "forwarding.destinations[0].retry_policy",
+                YAML.replace("method: POST", "retry_policy: {backoff: linear}"),
+                "forwarding.destinations[0].retry_policy.backoff",
             ),
             (
-                YAML.replace("method: POST", "timeout_seconds: 11"),
+                YAML.replace("method: POST", "timeout_seconds: 61"),
                 "forwarding.destinations[0].timeout_seconds",
             ),
             (
@@ -409,8 +374,8 @@ mod tests {
                 "forwarding.destinations[0].topic",
             ),
             (
-                format!("{YAML}    - {{name: two, type: http, url: 'http://127.0.0.1/two'}}\n"),
-                "forwarding.destinations",
+                format!("{YAML}    - {{name: two, type: http, url: 'http://127.1/two'}}\n"),
+                "forwarding.destinations[1].url",
             ),
         ] {
             let compiled = super::super::compile_yaml(&docket).unwrap();
@@ -419,6 +384,99 @@ mod tests {
                 .to_string();
             assert!(fail.starts_with(&format!("{path}:")), "{fail}");
             assert!(!fail.contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn p04_forwarding_is_revisioned_and_preserves_legacy_encodings() {
+        let compile = |yaml: &str| super::super::compile_yaml(yaml).unwrap();
+        let lower = |yaml: &str| lower_receiver(&compile(yaml), Some(&binding())).unwrap();
+        let old = lower(YAML);
+        let explicit_legacy_timeout = lower(&YAML.replace("method: POST", "timeout_seconds: 30"));
+        assert_eq!(
+            old.canonical_json(),
+            explicit_legacy_timeout.canonical_json()
+        );
+        assert_eq!(
+            old.canonical_json(),
+            serde_json::to_string(old.docket()).unwrap()
+        );
+        assert_eq!(
+            compile(YAML).revision(),
+            compile(&YAML.replace("method: POST", "method: POST\n      timeout_seconds: 30"))
+                .revision()
+        );
+        let p03 = YAML.replace("  endpoint:", "  authentication: {type: none}\n  endpoint:");
+        let old_p03 = lower(&p03);
+        assert!(old_p03.canonical_json().contains("http_receiver"));
+        assert!(!old_p03.canonical_json().contains("http_forwarding"));
+        let both = lower(&p03.replace("method: POST", "method: PUT\n      timeout_seconds: 2\n      headers: {Accept: application/json}\n      retry_policy: {}\n      authentication: {type: bearer, credential_ref: approved}"));
+        let policy = both.http_forwarding("sink").unwrap();
+        assert_eq!(policy.headers["accept"], "application/json");
+        assert_eq!(policy.retry.as_ref().unwrap().max_attempts, 3);
+        assert_eq!(policy.timeout_seconds, Some(2));
+        assert_ne!(old_p03.revision(), both.revision());
+        let stored = both.canonical_json();
+        let decoded = docket::decode_retained(&stored).unwrap();
+        assert_eq!(stored, decoded.canonical_json());
+        assert_eq!(both.revision(), decoded.revision());
+        for invalid in [
+            stored.replace("127.0.0.1", "localhost"),
+            stored.replace(
+                "\"http_forwarding\":{\"sink\"",
+                "\"http_forwarding\":{\"missing\"",
+            ),
+            stored.replace("\"accept\"", "\"authorization\""),
+        ] {
+            assert!(docket::decode_retained(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn p04_rejects_unsupported_active_fields_without_echoing_values() {
+        for (fields, path) in [
+            ("authentication: {type: oauth2}", "authentication.type"),
+            (
+                "authentication: {type: bearer, token: NEVER-ECHO}",
+                "authentication.token",
+            ),
+            (
+                "authentication: {type: bearer, token_url: NEVER-ECHO}",
+                "authentication.token_url",
+            ),
+            (
+                "authentication: {type: api_key, header: Host, credential_ref: approved}",
+                "authentication.header",
+            ),
+            (
+                "authentication: {type: bearer}",
+                "authentication.credential_ref",
+            ),
+            ("headers: {Accept: '$NEVER-ECHO'}", "headers"),
+            ("headers: {Content-Length: NEVER-ECHO}", "headers"),
+            (
+                "retry_policy: {backoff_strategy: linear}",
+                "retry_policy.backoff_strategy",
+            ),
+            (
+                "retry_policy: {max_attempts: 9}",
+                "retry_policy.max_attempts",
+            ),
+            (
+                "retry_policy: {initial_delay_seconds: 5, max_delay_seconds: 2}",
+                "retry_policy.max_delay_seconds",
+            ),
+        ] {
+            let yaml = YAML.replace("method: POST", fields);
+            let error = super::super::compile_yaml(&yaml)
+                .and_then(|plan| lower_receiver(&plan, Some(&binding())))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("forwarding.destinations[0].{path}")),
+                "{error}"
+            );
+            assert!(!error.contains("NEVER-ECHO"));
         }
     }
 

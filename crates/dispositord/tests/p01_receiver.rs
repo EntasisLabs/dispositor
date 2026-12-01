@@ -801,3 +801,6 @@ fn cmd_for_restart(dir: &Path, scope: &str, value: &str) -> Command {
     cmd.env(scope, value);
     cmd
 }
+
+#[path = "p01_receiver/p04.rs"]
+mod p04;

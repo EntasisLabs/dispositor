@@ -1,11 +1,17 @@
 //! Strict version-one docket compilation; contains no engine or persistence types.
+pub mod http_forwarding;
 pub mod http_receiver;
 
 use crate::{PlanRevision, ResolvedTransform};
+use http_forwarding::HttpForwarding;
 use http_receiver::HttpReceiverPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    str::FromStr,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +61,7 @@ pub struct IntegrationPlan {
     docket: Docket,
     revision: PlanRevision,
     http_receiver: Option<HttpReceiverPolicy>,
+    http_forwarding: BTreeMap<String, HttpForwarding>,
 }
 impl IntegrationPlan {
     pub fn docket(&self) -> &Docket {
@@ -69,14 +76,37 @@ impl IntegrationPlan {
     pub fn canonical_json(&self) -> String {
         self.canonical().expect("serializable docket")
     }
+    pub fn http_forwarding(&self, destination: &str) -> Option<&HttpForwarding> {
+        self.http_forwarding.get(destination)
+    }
+    pub fn has_http_forwarding(&self) -> bool {
+        !self.http_forwarding.is_empty()
+    }
     fn canonical(&self) -> serde_json::Result<String> {
-        match &self.http_receiver {
-            None => serde_json::to_string(&self.docket),
-            Some(policy) => serde_json::to_string(&ReceiverPlan {
+        if self.http_receiver.is_none() && self.http_forwarding.is_empty() {
+            serde_json::to_string(&self.docket)
+        } else {
+            serde_json::to_string(&ReceiverPlan {
                 docket: &self.docket,
-                http_receiver: policy,
-            }),
+                http_receiver: self.http_receiver.as_ref(),
+                http_forwarding: Cow::Borrowed(&self.http_forwarding),
+            })
         }
+    }
+    pub(crate) fn with_http_forwarding(
+        mut self,
+        policies: BTreeMap<String, HttpForwarding>,
+    ) -> Result<Self, String> {
+        if policies
+            .keys()
+            .any(|id| !self.docket.destinations.iter().any(|d| &d.id == id))
+        {
+            return Err("forwarding policy without matching destination".into());
+        }
+        self.http_forwarding = policies;
+        crate::keryx::validate_receiver_plan(&self).map_err(|e| e.to_string())?;
+        self.rehash()?;
+        Ok(self)
     }
     pub(crate) fn with_http_receiver(mut self, policy: HttpReceiverPolicy) -> Result<Self, String> {
         policy.validate()?;
@@ -94,20 +124,26 @@ impl IntegrationPlan {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ReceiverPlan<D, P> {
+struct ReceiverPlan<'a, D, P> {
     docket: D,
-    http_receiver: P,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_receiver: Option<P>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    http_forwarding: Cow<'a, BTreeMap<String, HttpForwarding>>,
 }
-
 /// Ledger-only decoder; ordinary M1 YAML continues to accept only `Docket`.
 /// The caller must check the returned revision against the retained hash.
 pub fn decode_retained(json: &str) -> Result<IntegrationPlan, String> {
     if let Ok(old) = serde_json::from_str::<Docket>(json) {
         return compile(old);
     }
-    let wrapper: ReceiverPlan<Docket, HttpReceiverPolicy> =
+    let wrapper: ReceiverPlan<'_, Docket, HttpReceiverPolicy> =
         serde_json::from_str(json).map_err(|_| "corrupt plan revision")?;
-    let plan = compile(wrapper.docket)?.with_http_receiver(wrapper.http_receiver)?;
+    let mut plan =
+        compile(wrapper.docket)?.with_http_forwarding(wrapper.http_forwarding.into_owned())?;
+    if let Some(policy) = wrapper.http_receiver {
+        plan = plan.with_http_receiver(policy)?;
+    }
     crate::keryx::validate_receiver_plan(&plan).map_err(|e| e.to_string())?;
     Ok(plan)
 }
@@ -171,6 +207,7 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
         docket,
         revision: PlanRevision(String::new()),
         http_receiver: None,
+        http_forwarding: BTreeMap::new(),
     };
     plan.rehash()?;
     Ok(plan)
