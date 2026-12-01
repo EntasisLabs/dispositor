@@ -35,6 +35,7 @@ pub(crate) struct Engine {
     pub blocking: Arc<Semaphore>,
     pub client: reqwest::Client,
     pub direct_client: reqwest::Client,
+    pub compiled_poll_lane: tokio::sync::Mutex<()>,
     pub options: Options,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,6 +117,55 @@ impl Engine {
         }
         Ok(bytes)
     }
+    /// Host-owned request/response seam: future strategies supply page targets
+    /// and interpret responses here, not in the fenced child publication path.
+    async fn fetch_page(
+        &self,
+        plan: &crate::IntegrationPlan,
+        url: &str,
+        cursor: Option<&str>,
+    ) -> JobResult<Page> {
+        let mut request = if let Some(source) = plan.http_source() {
+            // Retained compiled plans revalidate literal loopback on decode.
+            // P05 never applies credentials to a continuation or a redirect.
+            if cursor.is_some() {
+                return Err(fatal("compiled source does not support continuations"));
+            }
+            let mut request = self
+                .direct_client
+                .get(url)
+                .timeout(Duration::from_secs(source.timeout_seconds.into()));
+            if let Some(auth) = &source.authentication {
+                let (name, value) = crate::forwarding::source_header(plan, auth)
+                    .ok_or_else(|| retry("poll pre-send credential unavailable"))?;
+                request = request.header(name, value);
+            }
+            request
+        } else {
+            self.client.get(url)
+        };
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| retry("poll request failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let transient = status.is_server_error()
+                || status.as_u16() == 429
+                || (plan.http_source().is_some() && status.as_u16() == 408);
+            return Err(if transient {
+                retry("poll retryable rejection")
+            } else {
+                fatal("poll permanent rejection")
+            });
+        }
+        serde_json::from_slice(&self.body(response).await?)
+            .map_err(|_| fatal("invalid poll response"))
+    }
+
     async fn stage(
         &self,
         ctx: &JobContext,
@@ -188,26 +238,25 @@ impl Engine {
                         message: "page admission backpressure".into(),
                     });
                 }
-                let mut request = engine.client.get(&poll.url);
-                if let Some(cursor) = &cursor {
-                    request = request.query(&[("cursor", cursor)]);
-                }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|_| retry("poll request failed"))?;
-                if !response.status().is_success() {
-                    return Err(
-                        if response.status().is_server_error() || response.status().as_u16() == 429
-                        {
-                            retry("poll retryable rejection")
-                        } else {
-                            fatal("poll permanent rejection")
-                        },
-                    );
-                }
-                let page_data: Page = serde_json::from_slice(&engine.body(response).await?)
-                    .map_err(|_| fatal("invalid poll response"))?;
+                // One compiled page at a time per SDK (including across a reload).
+                // Leave contention in Stasis as a deferral, not a failed attempt.
+                let _poll_lane = if plan.http_source().is_some() {
+                    let lane = engine.compiled_poll_lane.try_lock().map_err(|_| {
+                        JobConsumeError::Deferred {
+                            scheduled_at: ctx.now() + chrono::Duration::milliseconds(200),
+                            message: "compiled poll overlap deferred".into(),
+                        }
+                    })?;
+                    ctx.heartbeat()
+                        .await
+                        .map_err(|_| retry("execution authority renewal failed"))?;
+                    Some(lane)
+                } else {
+                    None
+                };
+                let page_data = engine
+                    .fetch_page(&plan, &poll.url, cursor.as_deref())
+                    .await?;
                 if page_data.records.len() > poll.max_records_per_page {
                     return Err(fatal("page record bound exceeded"));
                 }

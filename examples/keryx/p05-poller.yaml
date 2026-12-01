@@ -1,0 +1,19 @@
+# Compile and pair with a reviewed binding before running the host.
+name: sample
+version: 1.0.0
+type: poller
+plugin_location: /not-installed/LegacyPoller.dll
+scheduler:
+  cron_expression: '* * * * *'
+  timezone: UTC
+  server:
+    name: fixture
+    type: http
+    address: http://127.0.0.1:8090/poll
+    timeout_seconds: 10
+forwarding:
+  destinations:
+    - name: sink
+      type: http
+      url: http://127.0.0.1:8091/sink
+      method: POST

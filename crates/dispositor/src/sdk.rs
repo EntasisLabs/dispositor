@@ -119,7 +119,10 @@ pub(crate) fn key(parts: &[&str]) -> String {
     )
 }
 
-fn schedule_definition(plan: &IntegrationPlan) -> Result<Option<RecurringDefinition>> {
+fn schedule_definition(
+    plan: &IntegrationPlan,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<RecurringDefinition>> {
     let Some(poll) = &plan.docket().poll else {
         return Ok(None);
     };
@@ -138,12 +141,18 @@ fn schedule_definition(plan: &IntegrationPlan) -> Result<Option<RecurringDefinit
         jitter_seconds: 0,
         enabled: true,
         max_attempts: 3,
-        next_run_at: chrono::Utc::now(),
+        next_run_at: now,
         last_run_at: None,
         lease_owner: None,
         lease_expires_at: None,
     };
-    schedule.next_run_at = schedule.compute_next_run_at(chrono::Utc::now())?;
+    schedule.next_run_at = schedule.compute_next_run_at(now).map_err(|e| {
+        if plan.http_source().is_some() {
+            error("scheduler.cron_expression: no future UTC occurrence")
+        } else {
+            e
+        }
+    })?;
     Ok(Some(schedule))
 }
 
@@ -208,6 +217,7 @@ impl Sdk {
             blocking: Arc::new(Semaphore::new(concurrency)),
             client,
             direct_client,
+            compiled_poll_lane: Mutex::new(()),
             options,
         });
         rt.register_consumer::<Work, _>(Arc::downgrade(&engine))?;
@@ -271,6 +281,47 @@ impl Sdk {
     /// Validate local egress grants without opening or mutating the ledger.
     pub fn verify_egress_credentials(plan: &IntegrationPlan) -> Result<()> {
         crate::forwarding::verify_credentials(plan)
+    }
+
+    /// Preflight scoped local grants without opening the Stasis ledger.
+    pub fn verify_source_credentials(plan: &IntegrationPlan) -> Result<()> {
+        crate::forwarding::verify_source(plan)
+    }
+
+    /// Activate one compiled poller and preserve other integrations. For a
+    /// dedicated host, `exclusive` replaces the desired set without rewiring
+    /// any queued work. The compiled source marker cannot be set by M1 YAML.
+    pub async fn activate_keryx_poller(
+        &self,
+        plan: &IntegrationPlan,
+        exclusive: bool,
+    ) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        self.validate_keryx_poller(plan).await?;
+        self.retain_active(plan, exclusive)?;
+        self.reconcile().await
+    }
+
+    /// Resume a dedicated poller host after rejecting its startup candidate.
+    pub async fn resume_single_keryx_poller(&self) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        let revisions = self.active_revisions()?;
+        let [revision] = revisions.as_slice() else {
+            return Err(error("exactly one retained active docket is required"));
+        };
+        let plan = self.engine.plan(revision)?;
+        self.validate_keryx_poller(&plan).await?;
+        self.reconcile().await
+    }
+
+    async fn validate_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
+        crate::contracts::keryx::validate_poller_plan(plan).map_err(|e| error(e.to_string()))?;
+        self.validate_schedule(plan)?;
+        Self::verify_source_credentials(plan)?;
+        Self::verify_egress_credentials(plan)?;
+        self.verify_receiver_transform(plan.docket().transform.resolved())
+            .await?;
+        Ok(())
     }
 
     async fn activate_receiver_inner(
@@ -362,23 +413,33 @@ impl Sdk {
         Ok(plan)
     }
     async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
-        if plan.http_receiver().is_some() || plan.has_http_forwarding() {
+        if plan.http_receiver().is_some()
+            || plan.has_http_forwarding()
+            || plan.http_source().is_some()
+        {
             return Err(error(
-                "receiver or forwarding policy requires the compiled receiver activation path",
+                "compiled HTTP policy requires its compiled activation path",
             ));
         }
         self.verify_transform(plan.docket().transform.resolved())
             .await?;
+        self.validate_schedule(plan)
+    }
+    fn validate_schedule(&self, plan: &IntegrationPlan) -> Result<()> {
         // Validate scheduler feasibility before committing desired state. A cron
         // expression can parse correctly yet have no future occurrences.
-        let _ = schedule_definition(plan)?;
+        let _ = schedule_definition(plan, self.engine.rt.clock().now())?;
         if plan
             .docket()
             .poll
             .as_ref()
             .is_some_and(|p| p.max_records_per_page + 2 > self.engine.options.max_pending)
         {
-            return Err(error("poll page bound exceeds SDK admission capacity"));
+            return Err(error(if plan.http_source().is_some() {
+                "scheduler: poll page bound exceeds SDK admission capacity"
+            } else {
+                "poll page bound exceeds SDK admission capacity"
+            }));
         }
         Ok(())
     }
@@ -474,8 +535,8 @@ impl Sdk {
             if existing.iter().any(|s| s.id == id) {
                 continue;
             }
-            let schedule =
-                schedule_definition(&plan)?.ok_or_else(|| error("poll schedule missing"))?;
+            let schedule = schedule_definition(&plan, self.engine.rt.clock().now())?
+                .ok_or_else(|| error("poll schedule missing"))?;
             self.engine.rt.register_recurring(schedule).await?;
         }
         Ok(())

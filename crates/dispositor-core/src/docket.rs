@@ -1,10 +1,12 @@
 //! Strict version-one docket compilation; contains no engine or persistence types.
 pub mod http_forwarding;
 pub mod http_receiver;
+pub mod http_source;
 
 use crate::{PlanRevision, ResolvedTransform};
 use http_forwarding::HttpForwarding;
 use http_receiver::HttpReceiverPolicy;
+use http_source::HttpSourcePolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -61,6 +63,7 @@ pub struct IntegrationPlan {
     docket: Docket,
     revision: PlanRevision,
     http_receiver: Option<HttpReceiverPolicy>,
+    http_source: Option<HttpSourcePolicy>,
     http_forwarding: BTreeMap<String, HttpForwarding>,
 }
 impl IntegrationPlan {
@@ -73,6 +76,9 @@ impl IntegrationPlan {
     pub fn http_receiver(&self) -> Option<&HttpReceiverPolicy> {
         self.http_receiver.as_ref()
     }
+    pub fn http_source(&self) -> Option<&HttpSourcePolicy> {
+        self.http_source.as_ref()
+    }
     pub fn canonical_json(&self) -> String {
         self.canonical().expect("serializable docket")
     }
@@ -83,12 +89,16 @@ impl IntegrationPlan {
         !self.http_forwarding.is_empty()
     }
     fn canonical(&self) -> serde_json::Result<String> {
-        if self.http_receiver.is_none() && self.http_forwarding.is_empty() {
+        if self.http_receiver.is_none()
+            && self.http_forwarding.is_empty()
+            && self.http_source.is_none()
+        {
             serde_json::to_string(&self.docket)
         } else {
-            serde_json::to_string(&ReceiverPlan {
+            serde_json::to_string(&CompiledPlan {
                 docket: &self.docket,
                 http_receiver: self.http_receiver.as_ref(),
+                http_source: Cow::Borrowed(&self.http_source),
                 http_forwarding: Cow::Borrowed(&self.http_forwarding),
             })
         }
@@ -104,13 +114,29 @@ impl IntegrationPlan {
             return Err("forwarding policy without matching destination".into());
         }
         self.http_forwarding = policies;
-        crate::keryx::validate_receiver_plan(&self).map_err(|e| e.to_string())?;
+        self.validate_compiled_shape()?;
+
         self.rehash()?;
         Ok(self)
+    }
+    pub(crate) fn with_http_source(mut self, policy: HttpSourcePolicy) -> Result<Self, String> {
+        self.http_source = Some(policy);
+        self.validate_compiled_shape()?;
+        self.rehash()?;
+        Ok(self)
+    }
+    fn validate_compiled_shape(&self) -> Result<(), String> {
+        if self.http_source.is_some() {
+            crate::keryx::validate_poller_plan(self)
+        } else {
+            crate::keryx::validate_receiver_plan(self)
+        }
+        .map_err(|e| e.to_string())
     }
     pub(crate) fn with_http_receiver(mut self, policy: HttpReceiverPolicy) -> Result<Self, String> {
         policy.validate()?;
         self.http_receiver = Some(policy);
+        self.validate_compiled_shape()?;
         self.rehash()?;
         Ok(self)
     }
@@ -124,12 +150,17 @@ impl IntegrationPlan {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ReceiverPlan<'a, D, P> {
+struct CompiledPlan<'a, D, P> {
     docket: D,
     #[serde(skip_serializing_if = "Option::is_none")]
     http_receiver: Option<P>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     http_forwarding: Cow<'a, BTreeMap<String, HttpForwarding>>,
+    #[serde(default, skip_serializing_if = "source_absent")]
+    http_source: Cow<'a, Option<HttpSourcePolicy>>,
+}
+fn source_absent(source: &Option<HttpSourcePolicy>) -> bool {
+    source.is_none()
 }
 /// Ledger-only decoder; ordinary M1 YAML continues to accept only `Docket`.
 /// The caller must check the returned revision against the retained hash.
@@ -137,14 +168,16 @@ pub fn decode_retained(json: &str) -> Result<IntegrationPlan, String> {
     if let Ok(old) = serde_json::from_str::<Docket>(json) {
         return compile(old);
     }
-    let wrapper: ReceiverPlan<'_, Docket, HttpReceiverPolicy> =
+    let wrapper: CompiledPlan<'_, Docket, HttpReceiverPolicy> =
         serde_json::from_str(json).map_err(|_| "corrupt plan revision")?;
-    let mut plan =
-        compile(wrapper.docket)?.with_http_forwarding(wrapper.http_forwarding.into_owned())?;
+    let mut plan = compile(wrapper.docket)?;
+    if let Some(policy) = wrapper.http_source.into_owned() {
+        plan = plan.with_http_source(policy)?;
+    }
+    plan = plan.with_http_forwarding(wrapper.http_forwarding.into_owned())?;
     if let Some(policy) = wrapper.http_receiver {
         plan = plan.with_http_receiver(policy)?;
     }
-    crate::keryx::validate_receiver_plan(&plan).map_err(|e| e.to_string())?;
     Ok(plan)
 }
 
@@ -207,6 +240,7 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
         docket,
         revision: PlanRevision(String::new()),
         http_receiver: None,
+        http_source: None,
         http_forwarding: BTreeMap::new(),
     };
     plan.rehash()?;

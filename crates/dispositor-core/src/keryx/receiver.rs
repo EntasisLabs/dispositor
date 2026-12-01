@@ -90,52 +90,11 @@ pub fn lower_receiver(
         connection_env => "receiver.connection_env",
         queue => "receiver.queue", consumer => "receiver.consumer");
 
-    let Forwarding { destinations } = &job.forwarding;
-    if !(1..=16).contains(&destinations.len()) {
-        return Err(invalid(
-            "forwarding.destinations",
-            "expected 1..=16 destinations",
-        ));
-    }
-    let mut lowered_destinations = Vec::with_capacity(destinations.len());
-    let mut forwarding = BTreeMap::new();
-    for (index, destination) in destinations.iter().enumerate() {
-        let (destination, policy) = super::forwarding::lower(index, destination)?;
-        if policy != Default::default() {
-            forwarding.insert(destination.id.clone(), policy);
-        }
-        lowered_destinations.push(destination);
-    }
-
-    let binding =
-        binding.ok_or_else(|| invalid("binding", "explicit Grapheme binding required"))?;
-    if binding.version != 1 {
-        return Err(invalid("binding.version", "unsupported binding version"));
-    }
-    if !docket::valid_id(&binding.tenant) {
-        return Err(invalid("binding.tenant", "invalid M1 tenant identifier"));
-    }
-    if !docket::valid_id(&binding.entrypoint) {
-        return Err(invalid(
-            "binding.entrypoint",
-            "invalid M1 entrypoint identifier",
-        ));
-    }
-    if !binding
-        .bundle_digest
-        .strip_prefix("sha256:")
-        .is_some_and(|hex| {
-            hex.len() == 64
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-    {
-        return Err(invalid(
-            "binding.bundle_digest",
-            "expected lowercase sha256 digest",
-        ));
-    }
+    let LoweredForwarding {
+        destinations,
+        policies,
+    } = lower_forwarding(&job.forwarding)?;
+    let (binding, transform) = lower_binding(binding)?;
     let route = format!("/webhooks/{}/{name}", binding.tenant);
     if endpoint.as_deref() != Some(route.as_str()) {
         return Err(invalid(
@@ -148,16 +107,13 @@ pub fn lower_receiver(
         version: 1,
         tenant: binding.tenant.clone(),
         integration: name.clone(),
-        transform: TransformRef {
-            entrypoint: binding.entrypoint.clone(),
-            artifact_digest: binding.bundle_digest.clone(),
-        },
+        transform,
         poll: None,
         webhook: true,
-        destinations: lowered_destinations,
+        destinations,
     })
     .map_err(|_| invalid("receiver", "invalid lowered M1 plan"))?
-    .with_http_forwarding(forwarding)
+    .with_http_forwarding(policies)
     .map_err(SpecError)?;
     if authentication.is_none() && rate_limiting.is_none() && processing.is_none() {
         return Ok(lowered);
@@ -238,6 +194,76 @@ pub fn lower_receiver(
     lowered.with_http_receiver(policy).map_err(SpecError)
 }
 
+pub(super) struct LoweredForwarding {
+    pub destinations: Vec<docket::HttpDestination>,
+    pub policies: BTreeMap<String, crate::docket::http_forwarding::HttpForwarding>,
+}
+
+pub(super) fn lower_forwarding(forwarding: &Forwarding) -> Result<LoweredForwarding, SpecError> {
+    let Forwarding { destinations } = forwarding;
+    if !(1..=16).contains(&destinations.len()) {
+        return Err(invalid(
+            "forwarding.destinations",
+            "expected 1..=16 destinations",
+        ));
+    }
+    let mut lowered_destinations = Vec::with_capacity(destinations.len());
+    let mut forwarding = BTreeMap::new();
+    for (index, destination) in destinations.iter().enumerate() {
+        let (destination, policy) = super::forwarding::lower(index, destination)?;
+        if policy != Default::default() {
+            forwarding.insert(destination.id.clone(), policy);
+        }
+        lowered_destinations.push(destination);
+    }
+
+    Ok(LoweredForwarding {
+        destinations: lowered_destinations,
+        policies: forwarding,
+    })
+}
+
+pub(super) fn lower_binding(
+    binding: Option<&ReceiverBinding>,
+) -> Result<(&ReceiverBinding, TransformRef), SpecError> {
+    let binding =
+        binding.ok_or_else(|| invalid("binding", "explicit Grapheme binding required"))?;
+    if binding.version != 1 {
+        return Err(invalid("binding.version", "unsupported binding version"));
+    }
+    if !docket::valid_id(&binding.tenant) {
+        return Err(invalid("binding.tenant", "invalid M1 tenant identifier"));
+    }
+    if !docket::valid_id(&binding.entrypoint) {
+        return Err(invalid(
+            "binding.entrypoint",
+            "invalid M1 entrypoint identifier",
+        ));
+    }
+    if !binding
+        .bundle_digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return Err(invalid(
+            "binding.bundle_digest",
+            "expected lowercase sha256 digest",
+        ));
+    }
+    Ok((
+        binding,
+        TransformRef {
+            entrypoint: binding.entrypoint.clone(),
+            artifact_digest: binding.bundle_digest.clone(),
+        },
+    ))
+}
+
 /// Check the supported runtime shape when resuming a retained M1 plan.
 /// The dedicated host must keep its own database; this is not provenance.
 pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
@@ -248,6 +274,21 @@ pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
             "expected an M1 webhook without polling",
         ));
     }
+    validate_forwarding(plan)?;
+    if [d.tenant.as_str(), d.integration.as_str()]
+        .iter()
+        .any(|segment| matches!(*segment, "." | ".."))
+    {
+        return Err(invalid(
+            "receiver.endpoint",
+            "dot path segments are not routable",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_forwarding(plan: &IntegrationPlan) -> Result<(), SpecError> {
+    let d = plan.docket();
     if !(1..=16).contains(&d.destinations.len()) {
         return Err(invalid(
             "forwarding.destinations",
@@ -267,15 +308,6 @@ pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
                 .validate()
                 .map_err(|(field, reason)| invalid(&format!("{path}.{field}"), reason))?;
         }
-    }
-    if [d.tenant.as_str(), d.integration.as_str()]
-        .iter()
-        .any(|segment| matches!(*segment, "." | ".."))
-    {
-        return Err(invalid(
-            "receiver.endpoint",
-            "dot path segments are not routable",
-        ));
     }
     Ok(())
 }

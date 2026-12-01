@@ -804,3 +804,6 @@ fn cmd_for_restart(dir: &Path, scope: &str, value: &str) -> Command {
 
 #[path = "p01_receiver/p04.rs"]
 mod p04;
+
+#[path = "p01_receiver/p05.rs"]
+mod p05;

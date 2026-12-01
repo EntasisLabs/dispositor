@@ -2,6 +2,8 @@
 mod forwarding;
 mod model;
 mod paging;
+mod poller;
+pub use poller::{lower_poller, validate_poller_plan};
 mod receiver;
 
 mod template;

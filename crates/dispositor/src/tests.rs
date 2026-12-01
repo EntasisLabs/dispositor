@@ -734,3 +734,4 @@ fn consumer_registration_does_not_keep_database_engine_alive() {
 
 #[cfg(feature = "grapheme")]
 mod combined;
+mod p05;

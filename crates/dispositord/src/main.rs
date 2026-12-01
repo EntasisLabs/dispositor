@@ -190,7 +190,7 @@ fn read_keryx(path: &str) -> io::Result<String> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-keryx PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-keryx and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
+    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-keryx|run-keryx-poller PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-keryx, run-keryx-poller and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
     match args.get(1).map(String::as_str) {
         Some("docket") => return docket_cli(&args[2..]),
         Some("validate" | "plan") => {
@@ -242,7 +242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::to_string_pretty(&candidate.capabilities(&backend)?)?
             );
         }
-        Some("run" | "run-native-fixture" | "run-keryx") => {
+        Some("run" | "run-native-fixture" | "run-keryx" | "run-keryx-poller") => {
             let file = args.get(2).ok_or(usage)?.clone();
             let db = args.get(3).ok_or(usage)?;
             let address: std::net::SocketAddr = args
@@ -255,9 +255,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let concurrency = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(4);
             let keryx_mode = args[1] == "run-keryx";
-            let read_candidate = if keryx_mode { p01::read } else { read_docket };
+            let poller_mode = args[1] == "run-keryx-poller";
+            let read_candidate = if keryx_mode || poller_mode {
+                p01::read
+            } else {
+                read_docket
+            };
             let input = read_candidate(&file);
-            let (sdk, mut previous) = if keryx_mode {
+            let (sdk, mut previous) = if poller_mode {
+                let backend = Arc::new(grapheme_backend(true)?);
+                let sdk = p01::start_poller(
+                    db,
+                    Options {
+                        concurrency,
+                        ..Default::default()
+                    },
+                    &input,
+                    backend,
+                )
+                .await?;
+                (sdk, input.ok())
+            } else if keryx_mode {
                 let mut options = Options {
                     concurrency,
                     ..Default::default()
@@ -318,6 +336,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     },
                                     Err(e) => eprintln!("receiver candidate rejected: {e}"),
+                                }
+                                previous = Some(text);
+                                continue;
+                            }
+                            if poller_mode {
+                                match p01::poller(&text) {
+                                    Ok(plan) => {
+                                        match watch_sdk.activate_keryx_poller(&plan, true).await {
+                                            Ok(()) => eprintln!("activated {}", plan.revision().0),
+                                            Err(e) => {
+                                                eprintln!("poller candidate activation failed: {e}")
+                                            }
+                                        }
+                                    }
+                                    Err(e) => eprintln!("poller candidate rejected: {e}"),
                                 }
                                 previous = Some(text);
                                 continue;

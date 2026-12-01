@@ -1,4 +1,4 @@
-//! Scoped local credential resolution for compiled fixture deliveries. Values
+//! Scoped local credential resolution for compiled HTTP requests. Values
 //! are read fresh before a send and never enter a job, plan or error.
 use crate::{IntegrationPlan, sdk::error};
 use dispositor_core::docket::{
@@ -64,7 +64,39 @@ pub(crate) fn credential_header(
     auth: &Authentication,
 ) -> Option<(HeaderName, HeaderValue)> {
     let path = std::env::var_os(grant_name(plan, destination, auth))?;
-    let secret = read_credential(Path::new(&path))?;
+    local_header(Path::new(&path), auth)
+}
+
+pub(crate) fn source_header(
+    plan: &IntegrationPlan,
+    auth: &Authentication,
+) -> Option<(HeaderName, HeaderValue)> {
+    let d = plan.docket();
+    let scope = [
+        d.tenant.as_str(),
+        d.integration.as_str(),
+        d.poll.as_ref()?.url.as_str(),
+        auth.scheme.name(),
+        auth.credential_ref.as_str(),
+    ];
+    let digest = Sha256::digest(serde_json::to_vec(&scope).expect("string tuple"));
+    let path = std::env::var_os(format!("DISPOSITOR_SOURCE_FILE_{digest:X}"))?;
+    local_header(Path::new(&path), auth)
+}
+
+pub(crate) fn verify_source(plan: &IntegrationPlan) -> Result<()> {
+    if let Some(auth) = plan.http_source().and_then(|p| p.authentication.as_ref())
+        && source_header(plan, auth).is_none()
+    {
+        return Err(error(
+            "scheduler.server.authentication.secret_env: no usable approved local credential",
+        ));
+    }
+    Ok(())
+}
+
+fn local_header(path: &Path, auth: &Authentication) -> Option<(HeaderName, HeaderValue)> {
+    let secret = read_credential(path)?;
     let (name, mut value) = match auth.scheme {
         Scheme::ApiKey if secret.iter().all(|b| (b'!'..=b'~').contains(b)) => {
             (HeaderName::from_static("x-api-key"), Vec::new())
