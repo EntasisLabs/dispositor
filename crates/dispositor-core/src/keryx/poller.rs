@@ -1,8 +1,8 @@
 //! One compiled scheduled HTTP source. No interpretation of CLR paths or
 //! discarded declarations; only bounded, revision-pinned pagination.
 use super::{
-    Authentication, Docket, DocketType, Ingress, Plan, ReceiverBinding, Scheduler, Server,
-    SpecError,
+    Authentication, Docket, DocketType, Forwarding, Ingress, Job, Plan, ReceiverBinding, Scheduler,
+    Server, SpecError,
     receiver::{
         LoweredForwarding, local_http_url, lower_binding, lower_forwarding, validate_forwarding,
     },
@@ -68,7 +68,7 @@ pub fn lower_poller(
         kind,
         plugin_location: _,
         receiver,
-        scheduler,
+        scheduler: _,
         forwarding: _,
         telemetry,
         configuration,
@@ -91,17 +91,51 @@ pub fn lower_poller(
     if !docket::valid_id(name) {
         return Err(invalid("name", "invalid integration identifier"));
     }
+    checked_scheduler(plan.docket())?;
+    if plan
+        .docket()
+        .scheduler
+        .as_ref()
+        .and_then(|s| s.server.as_ref())
+        .is_none()
+    {
+        return Err(invalid("scheduler.server", "required"));
+    }
+    let [job] = plan.jobs() else {
+        return Err(invalid("scheduler", "expected one compiled poll job"));
+    };
+    let Ingress::Poller {
+        address_template,
+        pagination,
+        ..
+    } = &job.ingress
+    else {
+        return Err(invalid("scheduler", "expected compiled poll ingress"));
+    };
+    lower_job(
+        job,
+        pagination.as_deref(),
+        address_template.clone(),
+        &job.forwarding,
+        name.clone(),
+        binding,
+    )
+}
+
+pub(super) fn checked_scheduler(d: &Docket) -> Result<(), SpecError> {
+    let scheduler = d
+        .scheduler
+        .as_ref()
+        .ok_or_else(|| invalid("scheduler", "required"))?;
     let Scheduler {
         cron_expression: _,
         queue: _,
         server: _,
-        pagination,
+        pagination: _,
         timezone,
         timeout_seconds,
         enabled,
-    } = scheduler
-        .as_ref()
-        .ok_or_else(|| invalid("scheduler", "required"))?;
+    } = scheduler;
     absent!(timeout_seconds => "scheduler.timeout_seconds");
     if *enabled == Some(false) {
         return Err(invalid(
@@ -112,14 +146,22 @@ pub fn lower_poller(
     if timezone.as_deref().is_some_and(|tz| tz != "UTC") {
         return Err(invalid("scheduler.timezone", "only UTC is supported"));
     }
-    let [job] = plan.jobs() else {
-        return Err(invalid("scheduler", "expected one compiled poll job"));
-    };
+    Ok(())
+}
+
+pub(super) fn lower_job(
+    job: &Job,
+    pagination: Option<&super::Pagination>,
+    address: String,
+    forwarding: &Forwarding,
+    integration: String,
+    binding: Option<&ReceiverBinding>,
+) -> Result<IntegrationPlan, SpecError> {
     let Ingress::Poller {
         cron_expression,
         queue,
         server,
-        address_template,
+        address_template: _,
         pagination: _,
         pagination_options: _,
     } = &job.ingress
@@ -133,20 +175,24 @@ pub fn lower_poller(
         ));
     }
     let schedule = cron(cron_expression)?;
+    let default_server = Server {
+        name: String::new(),
+        kind: "http".into(),
+        address: String::new(),
+        authentication: None,
+        timeout_seconds: 30,
+    };
     let Server {
-        name: _,
         kind,
-        address: _,
         authentication,
         timeout_seconds,
-    } = server
-        .as_deref()
-        .ok_or_else(|| invalid("scheduler.server", "required"))?;
+        ..
+    } = server.as_deref().unwrap_or(&default_server);
     if kind != "http" {
         return Err(invalid("scheduler.server.type", "expected http"));
     }
-    let (pagination, max_pages) = lower_pagination(pagination.as_ref())?;
-    if !source_url(address_template, pagination.as_ref()) {
+    let (pagination, max_pages) = lower_pagination(pagination)?;
+    if !source_url(&address, pagination.as_ref()) {
         return Err(invalid(
             "scheduler.server.address",
             "expected literal loopback HTTP URL without templates, credentials, query or fragment",
@@ -169,15 +215,15 @@ pub fn lower_poller(
     let LoweredForwarding {
         destinations,
         policies,
-    } = lower_forwarding(&job.forwarding)?;
+    } = lower_forwarding(forwarding)?;
     let (binding, transform) = lower_binding(binding)?;
     docket::compile(docket::Docket {
         version: 1,
         tenant: binding.tenant.clone(),
-        integration: name.clone(),
+        integration,
         transform,
         poll: Some(HttpPoll {
-            url: address_template.clone(),
+            url: address,
             schedule,
             max_pages,
             max_records_per_page: MAX_RECORDS,
@@ -196,7 +242,7 @@ pub fn lower_poller(
     .map_err(SpecError)
 }
 
-fn lower_pagination(
+pub(super) fn lower_pagination(
     declaration: Option<&super::Pagination>,
 ) -> Result<(Option<Pagination>, u32), SpecError> {
     let Some(p) = declaration else {
@@ -435,6 +481,9 @@ pub fn validate_poller_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
             "scheduler.cron_expression",
             "invalid retained schedule",
         ));
+    }
+    if let Some(pair) = plan.matrix_pair() {
+        pair.validate(plan)?;
     }
     validate_forwarding(plan)
 }

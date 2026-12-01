@@ -1,0 +1,49 @@
+name: matrix-fixture
+version: 1.0.0
+type: poller
+plugin_location: inert.dll
+configuration: {route: ignored-root}
+base_configuration:
+  base_url: 'http://127.0.0.1:8090/source/{tenant_id}/{endpoint_id}/{route}'
+  route: base
+  tenant_id: cannot-change-identity
+scheduler:
+  cron_expression: '0 0 29 2 *'
+  server:
+    name: fixture
+    address: 'http://127.0.0.1:8090/not-selected'
+    timeout_seconds: 5
+    authentication: {type: api_key, secret_env: fixture_source}
+  pagination: {strategy: offset-limit, page_size: 4, max_pages: 3}
+forwarding:
+  destinations:
+    - name: sink
+      type: http
+      method: POST
+      url: 'http://127.0.0.1:8090/sink/{tenant_id}/{endpoint_id}'
+      authentication: {type: api_key, credential_ref: fixture_sink}
+tenants:
+  - tenant_id: a-b
+    configuration: {route: tenant}
+    cron_expression: '0 1 29 2 *'
+  - tenant_id: a
+endpoints:
+  - endpoint_id: c
+  - endpoint_id: b-c
+    configuration: {route: endpoint}
+    pagination: {strategy: offset-limit, page_size: 3, max_pages: 3}
+overrides:
+  - tenant_id: a-b
+    endpoint_id: c
+    configuration: {route: pair}
+    cron_expression: '0 2 29 2 *'
+    pagination: {page_size: 2}
+    forwarding:
+      destinations:
+        - name: sink
+          type: http
+          method: POST
+          url: 'http://127.0.0.1:8090/override/{tenant_id}/{endpoint_id}'
+          authentication: {type: api_key, credential_ref: fixture_sink}
+  - {tenant_id: a, endpoint_id: c, enabled: false}
+multi_tenant: {max_parallel_jobs: 2, fail_fast: false, job_start_delay_ms: 100}

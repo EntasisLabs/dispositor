@@ -1,5 +1,7 @@
 //! KeryxFlux declaration reader and compiler, separate from the M1 runtime dialect.
 mod forwarding;
+mod matrix;
+pub use matrix::{MatrixBinding, MatrixCandidate, MatrixPair, PairIdentity, lower_matrix};
 mod model;
 mod paging;
 mod poller;

@@ -37,11 +37,15 @@ pub(crate) struct Engine {
     pub client: reqwest::Client,
     pub direct_client: reqwest::Client,
     pub compiled_poll_lane: tokio::sync::Mutex<()>,
+    pub matrix_lanes: crate::matrix::Lanes,
     pub options: Options,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Work {
+    MatrixStart {
+        revision: String,
+    },
     Page {
         revision: String,
         run: Option<String>,
@@ -66,15 +70,34 @@ pub(crate) enum Work {
     },
 }
 impl Work {
+    pub fn root(plan: &crate::IntegrationPlan) -> Self {
+        let revision = plan.revision().0.clone();
+        if plan
+            .matrix_pair()
+            .is_some_and(|pair| pair.start_delay_ms != 0)
+        {
+            Self::MatrixStart { revision }
+        } else {
+            Self::Page {
+                revision,
+                run: None,
+                cursor: None,
+                checkpoint: None,
+                page: 0,
+            }
+        }
+    }
     pub fn revision(&self) -> &str {
         match self {
-            Self::Page { revision, .. }
+            Self::MatrixStart { revision }
+            | Self::Page { revision, .. }
             | Self::Record { revision, .. }
             | Self::Delivery { revision, .. } => revision,
         }
     }
     pub fn kind(&self) -> &str {
         match self {
+            Self::MatrixStart { .. } => "matrix_start",
             Self::Page { .. } => "page",
             Self::Record { .. } => "record",
             Self::Delivery { .. } => "delivery",
@@ -178,6 +201,18 @@ impl Engine {
         run: &str,
         retry: Option<&Retry>,
     ) -> JobResult<()> {
+        self.stage_at(ctx, id, work, run, retry, ctx.now()).await
+    }
+
+    async fn stage_at(
+        &self,
+        ctx: &JobContext,
+        id: String,
+        work: Work,
+        run: &str,
+        retry: Option<&Retry>,
+        scheduled_at: chrono::DateTime<chrono::Utc>,
+    ) -> JobResult<()> {
         // Child identity represents logical work, independent of execution attempts.
         let grant = ctx
             .execution_grant
@@ -200,7 +235,7 @@ impl Engine {
                     trace_id: run.into(),
                     input_provenance: None,
                     placement: Default::default(),
-                    scheduled_at: ctx.now(),
+                    scheduled_at,
                     backoff_policy: retry.map_or_else(BackoffPolicy::default, |r| BackoffPolicy {
                         base_delay_seconds: i64::from(r.initial_delay_seconds),
                         max_delay_seconds: i64::from(r.max_delay_seconds),
@@ -219,7 +254,43 @@ impl Engine {
             .plan(work.revision())
             .map_err(|_| fatal("missing or corrupt plan revision"))?;
         let d = plan.docket();
+        let _matrix_lane = plan
+            .matrix_pair()
+            .map(|pair| {
+                engine
+                    .matrix_lanes
+                    .try_enter(pair)?
+                    .ok_or_else(|| JobConsumeError::Deferred {
+                        scheduled_at: ctx.now() + chrono::Duration::milliseconds(200),
+                        message: "matrix pair capacity deferred".into(),
+                    })
+            })
+            .transpose()?;
         match work {
+            Work::MatrixStart { revision } => {
+                let pair = plan
+                    .matrix_pair()
+                    .filter(|p| p.start_delay_ms != 0)
+                    .ok_or_else(|| fatal("invalid matrix start revision"))?;
+                let id = key(&["matrix-root", &revision, &ctx.job_id]);
+                engine
+                    .stage_at(
+                        &ctx,
+                        id.clone(),
+                        Work::Page {
+                            revision,
+                            run: None,
+                            cursor: None,
+                            checkpoint: None,
+                            page: 0,
+                        },
+                        &id,
+                        None,
+                        ctx.now() + chrono::Duration::milliseconds(i64::from(pair.start_delay_ms)),
+                    )
+                    .await?;
+                Ok(json!({"stage":"matrix_start"}))
+            }
             Work::Page {
                 revision,
                 run,
@@ -266,19 +337,23 @@ impl Engine {
                         message: "page admission backpressure".into(),
                     });
                 }
-                // One compiled page at a time per SDK (including across a reload).
+                // P05 retains its own single compiled page lane.
                 // Leave contention in Stasis as a deferral, not a failed attempt.
                 let _poll_lane = if plan.http_source().is_some() {
-                    let lane = engine.compiled_poll_lane.try_lock().map_err(|_| {
-                        JobConsumeError::Deferred {
-                            scheduled_at: ctx.now() + chrono::Duration::milliseconds(200),
-                            message: "compiled poll overlap deferred".into(),
-                        }
-                    })?;
+                    let lane = if plan.matrix_pair().is_none() {
+                        Some(engine.compiled_poll_lane.try_lock().map_err(|_| {
+                            JobConsumeError::Deferred {
+                                scheduled_at: ctx.now() + chrono::Duration::milliseconds(200),
+                                message: "compiled poll overlap deferred".into(),
+                            }
+                        })?)
+                    } else {
+                        None
+                    };
                     ctx.heartbeat()
                         .await
                         .map_err(|_| retry("execution authority renewal failed"))?;
-                    Some(lane)
+                    lane
                 } else {
                     None
                 };

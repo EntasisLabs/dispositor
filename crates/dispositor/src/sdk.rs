@@ -130,13 +130,7 @@ fn schedule_definition(
         id: format!("dispositor:{}", plan.revision().0),
         queue: "default".into(),
         job_type: "dispositor.work".into(),
-        payload_template_ref: encode_typed_payload(&Work::Page {
-            revision: plan.revision().0.clone(),
-            run: None,
-            cursor: None,
-            checkpoint: None,
-            page: 0,
-        })?,
+        payload_template_ref: encode_typed_payload(&Work::root(plan))?,
         cron_expr: poll.schedule.clone(),
         timezone: "UTC".into(),
         jitter_seconds: 0,
@@ -219,6 +213,7 @@ impl Sdk {
             client,
             direct_client,
             compiled_poll_lane: Mutex::new(()),
+            matrix_lanes: Default::default(),
             options,
         });
         rt.register_consumer::<Work, _>(Arc::downgrade(&engine))?;
@@ -298,6 +293,9 @@ impl Sdk {
         exclusive: bool,
     ) -> Result<()> {
         let _guard = self.intake.lock().await;
+        if plan.matrix_pair().is_some() {
+            return Err(error("matrix pair requires whole-matrix activation"));
+        }
         self.validate_keryx_poller(plan).await?;
         self.retain_active(plan, exclusive)?;
         self.reconcile().await
@@ -311,7 +309,40 @@ impl Sdk {
             return Err(error("exactly one retained active docket is required"));
         };
         let plan = self.engine.plan(revision)?;
+        if plan.matrix_pair().is_some() {
+            return Err(error("expected retained single poller"));
+        }
         self.validate_keryx_poller(&plan).await?;
+        self.reconcile().await
+    }
+
+    /// Atomically replace the desired set on a dedicated matrix host, only
+    /// after every pair has passed credential, schedule and WASM preflight.
+    pub async fn activate_keryx_matrix(
+        &self,
+        candidate: &crate::contracts::keryx::MatrixCandidate,
+    ) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        for plan in candidate.plans() {
+            self.validate_keryx_poller(plan).await?;
+        }
+        self.retain_set(candidate.plans(), true)?;
+        self.reconcile().await
+    }
+
+    pub async fn resume_keryx_matrix(&self) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        let revisions = self.active_revisions()?;
+        if revisions.is_empty() {
+            return Err(error("no retained active matrix"));
+        }
+        for revision in revisions {
+            let plan = self.engine.plan(&revision)?;
+            if plan.matrix_pair().is_none() {
+                return Err(error("expected retained matrix pairs"));
+            }
+            self.validate_keryx_poller(&plan).await?;
+        }
         self.reconcile().await
     }
 
@@ -372,15 +403,21 @@ impl Sdk {
     }
 
     fn retain_active(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
-        let d = plan.docket();
-        let revision = &plan.revision().0;
-        let json = plan.canonical_json();
+        self.retain_set(std::slice::from_ref(plan), exclusive)
+    }
+
+    fn retain_set(&self, plans: &[IntegrationPlan], exclusive: bool) -> Result<()> {
         self.engine.rt.job_store.session().with_tx(|tx| {
-            tx.execute("INSERT OR IGNORE INTO dispositor_plan(revision,docket) VALUES (?1,?2)",[revision,&json]).map_err(|_|error("retain plan revision failed"))?;
             if exclusive {
-                tx.execute("DELETE FROM dispositor_active WHERE tenant<>?1 OR integration<>?2",[&d.tenant,&d.integration]).map_err(|_|error("replace active docket failed"))?;
+                tx.execute("DELETE FROM dispositor_active", []).map_err(|_|error("replace active docket failed"))?;
             }
-            tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
+            for plan in plans {
+                let d = plan.docket();
+                let revision = &plan.revision().0;
+                let json = plan.canonical_json();
+                tx.execute("INSERT OR IGNORE INTO dispositor_plan(revision,docket) VALUES (?1,?2)",[revision,&json]).map_err(|_|error("retain plan revision failed"))?;
+                tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
+            }
             Ok(())
         })
     }
@@ -563,13 +600,7 @@ impl Sdk {
         }
         self.admit(
             &plan,
-            Work::Page {
-                revision: plan.revision().0.clone(),
-                run: None,
-                cursor: None,
-                checkpoint: None,
-                page: 0,
-            },
+            Work::root(&plan),
             &["poll", tenant, integration, run_key],
             None,
         )

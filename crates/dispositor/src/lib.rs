@@ -3,6 +3,7 @@ pub use dispositor_core as contracts;
 pub use dispositor_core::docket::{IntegrationPlan, compile_yaml};
 mod execution;
 mod forwarding;
+mod matrix;
 mod pagination;
 mod receiver;
 mod sdk;

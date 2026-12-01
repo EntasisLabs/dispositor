@@ -807,3 +807,6 @@ mod p04;
 
 #[path = "p01_receiver/p05.rs"]
 mod p05;
+
+#[path = "p01_receiver/p07.rs"]
+mod p07;

@@ -324,3 +324,6 @@ async fn compiled_poller_renews_lease_while_source_is_in_flight() {
 
 #[path = "p06.rs"]
 mod p06;
+
+#[path = "p07.rs"]
+mod p07;

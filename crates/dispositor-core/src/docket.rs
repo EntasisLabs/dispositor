@@ -3,7 +3,7 @@ pub mod http_forwarding;
 pub mod http_receiver;
 pub mod http_source;
 
-use crate::{PlanRevision, ResolvedTransform};
+use crate::{PlanRevision, ResolvedTransform, keryx::MatrixPair};
 use http_forwarding::HttpForwarding;
 use http_receiver::HttpReceiverPolicy;
 use http_source::HttpSourcePolicy;
@@ -64,6 +64,7 @@ pub struct IntegrationPlan {
     revision: PlanRevision,
     http_receiver: Option<HttpReceiverPolicy>,
     http_source: Option<HttpSourcePolicy>,
+    matrix_pair: Option<MatrixPair>,
     http_forwarding: BTreeMap<String, HttpForwarding>,
 }
 impl IntegrationPlan {
@@ -78,6 +79,9 @@ impl IntegrationPlan {
     }
     pub fn http_source(&self) -> Option<&HttpSourcePolicy> {
         self.http_source.as_ref()
+    }
+    pub fn matrix_pair(&self) -> Option<&MatrixPair> {
+        self.matrix_pair.as_ref()
     }
     pub fn canonical_json(&self) -> String {
         self.canonical().expect("serializable docket")
@@ -99,6 +103,7 @@ impl IntegrationPlan {
                 docket: &self.docket,
                 http_receiver: self.http_receiver.as_ref(),
                 http_source: Cow::Borrowed(&self.http_source),
+                matrix_pair: Cow::Borrowed(&self.matrix_pair),
                 http_forwarding: Cow::Borrowed(&self.http_forwarding),
             })
         }
@@ -121,6 +126,15 @@ impl IntegrationPlan {
     }
     pub(crate) fn with_http_source(mut self, policy: HttpSourcePolicy) -> Result<Self, String> {
         self.http_source = Some(policy);
+        self.validate_compiled_shape()?;
+        self.rehash()?;
+        Ok(self)
+    }
+    pub(crate) fn with_matrix_pair(mut self, pair: MatrixPair) -> Result<Self, String> {
+        if self.http_source.is_none() {
+            return Err("matrix pair requires compiled HTTP source".into());
+        }
+        self.matrix_pair = Some(pair);
         self.validate_compiled_shape()?;
         self.rehash()?;
         Ok(self)
@@ -158,6 +172,11 @@ struct CompiledPlan<'a, D, P> {
     http_forwarding: Cow<'a, BTreeMap<String, HttpForwarding>>,
     #[serde(default, skip_serializing_if = "source_absent")]
     http_source: Cow<'a, Option<HttpSourcePolicy>>,
+    #[serde(default, skip_serializing_if = "pair_absent")]
+    matrix_pair: Cow<'a, Option<MatrixPair>>,
+}
+fn pair_absent(pair: &Option<MatrixPair>) -> bool {
+    pair.is_none()
 }
 fn source_absent(source: &Option<HttpSourcePolicy>) -> bool {
     source.is_none()
@@ -177,6 +196,9 @@ pub fn decode_retained(json: &str) -> Result<IntegrationPlan, String> {
     plan = plan.with_http_forwarding(wrapper.http_forwarding.into_owned())?;
     if let Some(policy) = wrapper.http_receiver {
         plan = plan.with_http_receiver(policy)?;
+    }
+    if let Some(pair) = wrapper.matrix_pair.into_owned() {
+        plan = plan.with_matrix_pair(pair)?;
     }
     Ok(plan)
 }
@@ -241,6 +263,7 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
         revision: PlanRevision(String::new()),
         http_receiver: None,
         http_source: None,
+        matrix_pair: None,
         http_forwarding: BTreeMap::new(),
     };
     plan.rehash()?;
