@@ -9,7 +9,7 @@ use super::{
 };
 use crate::docket::{
     self, HttpPoll, IntegrationPlan, http_forwarding,
-    http_source::{HttpSourcePolicy, OffsetMode, Pagination, offset_path},
+    http_source::{DateWindow, HttpSourcePolicy, OffsetMode, Pagination, offset_path},
 };
 
 const MAX_RECORDS: usize = 100;
@@ -91,7 +91,7 @@ pub fn lower_poller(
     if !docket::valid_id(name) {
         return Err(invalid("name", "invalid integration identifier"));
     }
-    checked_scheduler(plan.docket())?;
+    let scheduler = checked_scheduler(plan.docket())?;
     if plan
         .docket()
         .scheduler
@@ -119,10 +119,11 @@ pub fn lower_poller(
         &job.forwarding,
         name.clone(),
         binding,
+        scheduler.date_window.as_ref(),
     )
 }
 
-pub(super) fn checked_scheduler(d: &Docket) -> Result<(), SpecError> {
+pub(super) fn checked_scheduler(d: &Docket) -> Result<&Scheduler, SpecError> {
     let scheduler = d
         .scheduler
         .as_ref()
@@ -132,6 +133,7 @@ pub(super) fn checked_scheduler(d: &Docket) -> Result<(), SpecError> {
         queue: _,
         server: _,
         pagination: _,
+        date_window: _,
         timezone,
         timeout_seconds,
         enabled,
@@ -146,7 +148,7 @@ pub(super) fn checked_scheduler(d: &Docket) -> Result<(), SpecError> {
     if timezone.as_deref().is_some_and(|tz| tz != "UTC") {
         return Err(invalid("scheduler.timezone", "only UTC is supported"));
     }
-    Ok(())
+    Ok(scheduler)
 }
 
 pub(super) fn lower_job(
@@ -156,6 +158,7 @@ pub(super) fn lower_job(
     forwarding: &Forwarding,
     integration: String,
     binding: Option<&ReceiverBinding>,
+    date_window: Option<&DateWindow>,
 ) -> Result<IntegrationPlan, SpecError> {
     let Ingress::Poller {
         cron_expression,
@@ -236,6 +239,7 @@ pub(super) fn lower_job(
             timeout_seconds,
             authentication,
             pagination,
+            date_window: date_window.cloned(),
         })
     })
     .and_then(|p| p.with_http_forwarding(policies))
@@ -436,6 +440,21 @@ pub fn validate_poller_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
             "scheduler.server.address",
             "expected literal loopback HTTP URL",
         ));
+    }
+    if let Some(window) = &source.date_window {
+        window.validate().map_err(|e| SpecError(e.into()))?;
+        if matches!(source.pagination, Some(Pagination::LinkHeader { .. })) {
+            return Err(invalid(
+                "scheduler.pagination.strategy",
+                "link-header cannot preserve the bound date window",
+            ));
+        }
+        if poll.url.len() > 2048 {
+            return Err(invalid(
+                "scheduler.server.address",
+                "date-window source URL exceeds 2048 bytes",
+            ));
+        }
     }
     if !(1..=60).contains(&source.timeout_seconds) {
         return Err(invalid(

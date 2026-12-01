@@ -78,14 +78,9 @@ pub fn lower_matrix(plan: &Plan, bindings: &[MatrixBinding]) -> Result<MatrixCan
     let policy = plan.matrix_execution().ok_or_else(|| {
         SpecError("matrix: expected compiled tenant × endpoint declaration".into())
     })?;
-    if d.receiver.is_some()
-        || d.telemetry.is_some()
-        || d.error_handling.is_some()
-        || d.date_variables.is_some()
-    {
+    if d.receiver.is_some() || d.telemetry.is_some() || d.error_handling.is_some() {
         return Err(SpecError(
-            "matrix: receiver, telemetry, error_handling and date_variables are not executable"
-                .into(),
+            "matrix: receiver, telemetry and error_handling are not executable".into(),
         ));
     }
     if !valid_id(&d.name) || !(1..=MAX_PAIRS).contains(&plan.jobs().len()) {
@@ -103,7 +98,12 @@ pub fn lower_matrix(plan: &Plan, bindings: &[MatrixBinding]) -> Result<MatrixCan
             "multi_tenant.job_start_delay_ms: maximum is 60000".into(),
         ));
     }
-    poller::checked_scheduler(d)?;
+    if d.date_variables.is_some() {
+        return Err(SpecError(
+            "date_variables: preview-only; use scheduler.date_window".into(),
+        ));
+    }
+    let scheduler = poller::checked_scheduler(d)?;
     let last_delay = (plan.jobs().len() as u32 - 1) * policy.job_start_delay_ms;
     if last_delay > MAX_DELAY_MS {
         return Err(SpecError(
@@ -137,10 +137,27 @@ pub fn lower_matrix(plan: &Plan, bindings: &[MatrixBinding]) -> Result<MatrixCan
                 "matrix_bindings: exact binding required for each active pair".into(),
             ));
         }
-        if !job.date_variables.is_empty() {
-            return Err(SpecError(
-                "matrix: active date_variables are not executable".into(),
-            ));
+        for (path, index) in [
+            (
+                "tenants",
+                d.tenants.iter().flatten().position(|t| {
+                    super::fold(&t.tenant_id) == super::fold(tenant_id)
+                        && t.date_variables.is_some()
+                }),
+            ),
+            (
+                "endpoints",
+                d.endpoints.iter().flatten().position(|e| {
+                    super::fold(&e.endpoint_id) == super::fold(endpoint_id)
+                        && e.date_variables.is_some()
+                }),
+            ),
+        ] {
+            if let Some(index) = index {
+                return Err(SpecError(format!(
+                    "{path}[{index}].date_variables: preview-only; use scheduler.date_window"
+                )));
+            }
         }
         let Ingress::Poller {
             address_template,
@@ -205,6 +222,7 @@ pub fn lower_matrix(plan: &Plan, bindings: &[MatrixBinding]) -> Result<MatrixCan
             &forwarding,
             pair.identity.integration(),
             binding,
+            scheduler.date_window.as_ref(),
         )?;
         pairs.push(lowered.with_matrix_pair(pair).map_err(SpecError)?);
     }
@@ -321,6 +339,38 @@ mod tests {
             matrix.plans()[0].http_source().unwrap().pagination,
             Some(crate::docket::http_source::Pagination::OffsetLimit { size: 4, .. })
         ));
+    }
+
+    #[test]
+    fn p08_matrix_date_policy_retained_per_pair_and_legacy_overrides_fail_by_path() {
+        let yaml = YAML.replace(
+            "scheduler:\n",
+            "scheduler:\n  date_window: {lookback_seconds: 300}\n",
+        );
+        let candidate =
+            lower_matrix(&super::super::compile_yaml(&yaml).unwrap(), &bindings()).unwrap();
+        for pair in candidate.plans() {
+            let retained = crate::docket::decode_retained(&pair.canonical_json()).unwrap();
+            assert_eq!(
+                retained
+                    .http_source()
+                    .unwrap()
+                    .date_window
+                    .as_ref()
+                    .unwrap()
+                    .lookback_seconds,
+                300
+            );
+            assert_eq!(retained.revision(), pair.revision());
+        }
+        let yaml = yaml.replacen(
+            "  - tenant_id: a-b\n",
+            "  - tenant_id: a-b\n    date_variables: [{name: date, offset_expression: '-1h'}]\n",
+            1,
+        );
+        let err =
+            lower_matrix(&super::super::compile_yaml(&yaml).unwrap(), &bindings()).unwrap_err();
+        assert!(err.to_string().contains("tenants[0].date_variables"));
     }
 
     #[test]

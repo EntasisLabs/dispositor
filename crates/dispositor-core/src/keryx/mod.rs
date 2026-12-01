@@ -73,6 +73,15 @@ pub fn read_yaml(yaml: &str) -> Result<Docket, SpecError> {
     if value.get("server_information").is_some() {
         return Err(SpecError("legacy poller dialect: migrate server_information to scheduler.server and endpoint name/path/cache/template_arguments to the current scheduler or tenant/endpoint model; no lossless automatic mapping".into()));
     }
+    if let Some(date_window) = value.get("scheduler").and_then(|s| s.get("date_window"))
+        && serde_yaml::from_value::<crate::docket::http_source::DateWindow>(date_window.clone())
+            .is_err()
+    {
+        return Err(SpecError(
+            "scheduler.date_window: expected a lookback policy with supported fields and format"
+                .into(),
+        ));
+    }
     serde_yaml::from_str(yaml).map_err(yaml_error)
 }
 

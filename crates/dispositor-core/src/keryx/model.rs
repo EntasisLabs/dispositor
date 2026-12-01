@@ -122,6 +122,9 @@ model!(Scheduler {
     /// May be omitted in a matrix with an effective base_url for each job.
     server: Option<Server>,
     pagination: Option<Pagination>,
+    /// Dispositor-native executable lookback, not upstream date_variables.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date_window: Option<crate::docket::http_source::DateWindow>,
     timezone: Option<String>,
     timeout_seconds: Option<u32>,
     enabled: Option<bool>,

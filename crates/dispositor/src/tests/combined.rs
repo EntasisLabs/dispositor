@@ -404,3 +404,6 @@ async fn embedded_compiled_receiver_uses_the_same_pinned_activation_gate() {
     assert_eq!(deliveries[0].2["module_revision"], "A");
     assert_eq!(deliveries[0].2["plan_revision"], active.plan_revision);
 }
+
+#[path = "p08.rs"]
+mod p08;

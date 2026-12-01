@@ -86,6 +86,32 @@
       ],
       "type": "object"
     },
+    "DateWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/WindowFormat"
+            }
+          ],
+          "default": "rfc3339"
+        },
+        "lookback_seconds": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "timezone": {
+          "default": "UTC",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lookback_seconds"
+      ],
+      "type": "object"
+    },
     "Destination": {
       "additionalProperties": false,
       "properties": {
@@ -729,6 +755,17 @@
         "cron_expression": {
           "type": "string"
         },
+        "date_window": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DateWindow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dispositor-native executable lookback, not upstream date_variables."
+        },
         "enabled": {
           "type": [
             "boolean",
@@ -951,6 +988,14 @@
         "tenant_id"
       ],
       "type": "object"
+    },
+    "WindowFormat": {
+      "enum": [
+        "rfc3339",
+        "unix",
+        "unix_ms"
+      ],
+      "type": "string"
     }
   },
   "description": "KeryxFlux source declaration, not the M1 executable docket.",

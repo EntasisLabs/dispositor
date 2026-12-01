@@ -1,0 +1,20 @@
+# P08: explicit Dispositor-native date window, with a separately reviewed binding.
+name: sample
+version: 1.0.0
+type: poller
+plugin_location: inert.dll
+scheduler:
+  cron_expression: '* * * * *'
+  timezone: UTC
+  date_window: {lookback_seconds: 86400, timezone: America/New_York, format: rfc3339}
+  server:
+    name: fixture
+    address: http://127.0.0.1:8090/old/{offset}/{limit}
+  pagination:
+    strategy: offset-limit
+    page_size: 1
+    max_pages: 2
+    options: {use_path_parameters: 'true'}
+forwarding:
+  destinations:
+    - {name: sink, type: http, url: 'http://127.0.0.1:8090/sink', method: POST}

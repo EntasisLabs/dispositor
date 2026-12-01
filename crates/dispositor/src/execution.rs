@@ -4,9 +4,12 @@ use crate::{
         TransformInvocation,
     },
     pagination,
-    sdk::{DurableTransform, Options, key, transform_error},
+    sdk::{DurableTransform, Options, key, schedule_id, transform_error},
 };
-use dispositor_core::docket::http_forwarding::{Method, Retry, Scheme};
+use dispositor_core::docket::{
+    http_forwarding::{Method, Retry, Scheme},
+    http_source::BoundWindow,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stasis::{
@@ -43,6 +46,10 @@ pub(crate) struct Engine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Work {
+    DateStart {
+        revision: String,
+        window: Option<BoundWindow>,
+    },
     MatrixStart {
         revision: String,
     },
@@ -52,6 +59,8 @@ pub(crate) enum Work {
         cursor: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<pagination::Checkpoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<BoundWindow>,
         page: u32,
     },
     Record {
@@ -72,7 +81,12 @@ pub(crate) enum Work {
 impl Work {
     pub fn root(plan: &crate::IntegrationPlan) -> Self {
         let revision = plan.revision().0.clone();
-        if plan
+        if plan.http_source().is_some_and(|s| s.date_window.is_some()) {
+            Self::DateStart {
+                revision,
+                window: None,
+            }
+        } else if plan
             .matrix_pair()
             .is_some_and(|pair| pair.start_delay_ms != 0)
         {
@@ -83,13 +97,15 @@ impl Work {
                 run: None,
                 cursor: None,
                 checkpoint: None,
+                window: None,
                 page: 0,
             }
         }
     }
     pub fn revision(&self) -> &str {
         match self {
-            Self::MatrixStart { revision }
+            Self::DateStart { revision, .. }
+            | Self::MatrixStart { revision }
             | Self::Page { revision, .. }
             | Self::Record { revision, .. }
             | Self::Delivery { revision, .. } => revision,
@@ -97,6 +113,7 @@ impl Work {
     }
     pub fn kind(&self) -> &str {
         match self {
+            Self::DateStart { .. } => "date_start",
             Self::MatrixStart { .. } => "matrix_start",
             Self::Page { .. } => "page",
             Self::Record { .. } => "record",
@@ -123,6 +140,27 @@ pub(crate) struct Record {
 }
 fn compiled_page_id(revision: &str, run: &str, page: u32) -> String {
     key(&["compiled-page", revision, run, &page.to_string()])
+}
+// Locked Stasis c40adec store_runtime::materialize_recurring. `scheduled_at`
+// is mutable under deferral/retry; the occurrence's enqueue key is not.
+fn creation_time(
+    revision: &str,
+    job: &stasis::domain::runtime::job::Job,
+) -> JobResult<chrono::DateTime<chrono::Utc>> {
+    let definition = schedule_id(revision);
+    let invalid = || fatal("unrecognized date-window occurrence identity");
+    if job.correlation_id != definition || job.causation_id != definition {
+        return Err(invalid());
+    }
+    let suffix = job
+        .idempotency_key
+        .strip_prefix(&format!("recurring:{definition}:"))
+        .ok_or_else(invalid)?;
+    let seconds = suffix.parse::<i64>().map_err(|_| invalid())?;
+    if suffix != seconds.to_string() {
+        return Err(invalid());
+    }
+    chrono::DateTime::from_timestamp_secs(seconds).ok_or_else(invalid)
 }
 fn fatal(s: &str) -> JobConsumeError {
     JobConsumeError::Fatal(s.into())
@@ -267,6 +305,49 @@ impl Engine {
             })
             .transpose()?;
         match work {
+            Work::DateStart { revision, window } => {
+                let policy = plan
+                    .http_source()
+                    .and_then(|s| s.date_window.as_ref())
+                    .ok_or_else(|| fatal("missing reviewed date window"))?;
+                let window = match window {
+                    Some(window) if policy.accepts(&window) => window,
+                    Some(_) => return Err(fatal("invalid explicit date window")),
+                    None => {
+                        let job = engine
+                            .rt
+                            .job_store
+                            .get(&ctx.job_id)
+                            .await?
+                            .ok_or_else(|| fatal("missing date-window occurrence"))?;
+                        policy
+                            .lookback(creation_time(&revision, &job)?)
+                            .map_err(fatal)?
+                    }
+                };
+                let id = compiled_page_id(&revision, &ctx.job_id, 0);
+                let delay = plan
+                    .matrix_pair()
+                    .map_or(0, |p| i64::from(p.start_delay_ms));
+                engine
+                    .stage_at(
+                        &ctx,
+                        id,
+                        Work::Page {
+                            revision,
+                            run: Some(ctx.job_id.clone()),
+                            cursor: None,
+                            checkpoint: None,
+                            window: Some(window),
+                            page: 0,
+                        },
+                        &ctx.job_id,
+                        None,
+                        ctx.now() + chrono::TimeDelta::milliseconds(delay),
+                    )
+                    .await?;
+                Ok(json!({"stage":"date_start"}))
+            }
             Work::MatrixStart { revision } => {
                 let pair = plan
                     .matrix_pair()
@@ -282,6 +363,7 @@ impl Engine {
                             run: None,
                             cursor: None,
                             checkpoint: None,
+                            window: None,
                             page: 0,
                         },
                         &id,
@@ -296,6 +378,7 @@ impl Engine {
                 run,
                 cursor,
                 checkpoint,
+                window,
                 page,
             } => {
                 let poll = d
@@ -307,9 +390,20 @@ impl Engine {
                 }
                 let source = plan.http_source();
                 let strategy = source.and_then(|source| source.pagination.as_ref());
+                match (source.and_then(|s| s.date_window.as_ref()), &window) {
+                    (None, None) => {}
+                    (Some(policy), Some(bound)) if policy.accepts(bound) => {}
+                    _ => return Err(fatal("invalid date-window checkpoint")),
+                }
                 let run = if source.is_some() {
                     match (page, run, &cursor, strategy, &checkpoint) {
-                        (0, None, None, _, None) => ctx.job_id.clone(),
+                        (0, None, None, _, None) if window.is_none() => ctx.job_id.clone(),
+                        (0, Some(run), None, _, None)
+                            if window.is_some()
+                                && ctx.job_id == compiled_page_id(&revision, &run, 0) =>
+                        {
+                            run
+                        }
                         (1.., Some(run), None, Some(_), _)
                             if ctx.job_id == compiled_page_id(&revision, &run, page) =>
                         {
@@ -323,6 +417,9 @@ impl Engine {
                     }
                     run.unwrap_or_else(|| ctx.job_id.clone())
                 };
+                // P06 owns the pagination URL and checks its continuation fingerprint.
+                // Add the two fixed query pairs after its scope checks, not to the base
+                // URL (offset path and fingerprint semantics must stay unchanged).
                 let target = strategy
                     .map(|strategy| {
                         pagination::target(strategy, &poll.url, page, checkpoint.as_ref())
@@ -357,10 +454,28 @@ impl Engine {
                 } else {
                     None
                 };
+                let wire_target = window
+                    .as_ref()
+                    .map(|window| {
+                        let mut url = match &target {
+                            Some(url) => url.clone(),
+                            None => reqwest::Url::parse(&poll.url)
+                                .map_err(|_| fatal("invalid date-window source URL"))?,
+                        };
+                        window.append_query(&mut url);
+                        if url.as_str().len() > 4096 {
+                            return Err(fatal("date-window request target exceeds bounds"));
+                        }
+                        Ok(url)
+                    })
+                    .transpose()?;
                 let response = engine
                     .fetch_page(
                         &plan,
-                        target.as_ref().map_or(&poll.url, reqwest::Url::as_str),
+                        wire_target
+                            .as_ref()
+                            .or(target.as_ref())
+                            .map_or(&poll.url, reqwest::Url::as_str),
                         cursor.as_deref(),
                     )
                     .await?;
@@ -451,6 +566,7 @@ impl Engine {
                                     pagination::Advance::Dynamic(next) => Some(next),
                                     _ => None,
                                 },
+                                window,
                                 page: page + 1,
                             },
                             &run,

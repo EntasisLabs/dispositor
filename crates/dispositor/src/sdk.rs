@@ -119,6 +119,10 @@ pub(crate) fn key(parts: &[&str]) -> String {
     )
 }
 
+pub(crate) fn schedule_id(revision: &str) -> String {
+    format!("dispositor:{revision}")
+}
+
 fn schedule_definition(
     plan: &IntegrationPlan,
     now: chrono::DateTime<chrono::Utc>,
@@ -127,7 +131,7 @@ fn schedule_definition(
         return Ok(None);
     };
     let mut schedule = RecurringDefinition {
-        id: format!("dispositor:{}", plan.revision().0),
+        id: schedule_id(&plan.revision().0),
         queue: "default".into(),
         job_type: "dispositor.work".into(),
         payload_template_ref: encode_typed_payload(&Work::root(plan))?,
@@ -554,7 +558,7 @@ impl Sdk {
         for revision in revisions {
             let plan = self.engine.plan(&revision)?;
             if let Some(p) = &plan.docket().poll {
-                desired.insert(format!("dispositor:{revision}"), (plan.clone(), p.clone()));
+                desired.insert(schedule_id(&revision), (plan.clone(), p.clone()));
             }
         }
         let existing = self.engine.rt.recurring_store.list().await?;
@@ -598,10 +602,59 @@ impl Sdk {
         if plan.docket().poll.is_none() {
             return Err(error("poll not configured"));
         }
+        let work = if let Some(policy) = plan.http_source().and_then(|s| s.date_window.as_ref()) {
+            let window = policy
+                .lookback(self.engine.rt.clock().now())
+                .map_err(error)?;
+            Work::DateStart {
+                revision: plan.revision().0.clone(),
+                window: Some(window),
+            }
+        } else {
+            Work::root(&plan)
+        };
+        self.admit(&plan, work, &["poll", tenant, integration, run_key], None)
+            .await
+            .map_err(Into::into)
+    }
+    /// Admit one explicit historical [from, until) window on the active reviewed
+    /// poll plan. Same tenant/integration/key/boundaries returns the original run.
+    /// Does not register or advance a recurrence.
+    pub async fn backfill(
+        &self,
+        tenant: &str,
+        integration: &str,
+        run_key: &str,
+        from: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<String> {
+        let _guard = self.intake.lock().await;
+        if run_key.is_empty() || run_key.len() > 256 {
+            return Err(error("invalid backfill run key"));
+        }
+        if until > self.engine.rt.clock().now() {
+            return Err(error("backfill end must not be in the future"));
+        }
+        let plan = self.active(tenant, integration)?;
+        let policy = plan
+            .http_source()
+            .and_then(|s| s.date_window.as_ref())
+            .ok_or_else(|| error("scheduler.date_window: reviewed date-window poller required"))?;
+        let window = policy.bind(from, until).map_err(error)?;
         self.admit(
             &plan,
-            Work::root(&plan),
-            &["poll", tenant, integration, run_key],
+            Work::DateStart {
+                revision: plan.revision().0.clone(),
+                window: Some(window),
+            },
+            &[
+                "backfill",
+                tenant,
+                integration,
+                run_key,
+                &from.timestamp().to_string(),
+                &until.timestamp().to_string(),
+            ],
             None,
         )
         .await
@@ -756,7 +809,7 @@ impl Sdk {
             trace_id: id.clone(),
             input_provenance: None,
             placement: Default::default(),
-            scheduled_at: chrono::Utc::now(),
+            scheduled_at: self.engine.rt.clock().now(),
             backoff_policy: Default::default(),
         }
         .into_job();
