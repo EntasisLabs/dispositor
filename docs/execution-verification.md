@@ -1,5 +1,7 @@
 # Native execution verification — 2026-11-30
 
+> Historical build-space measurements and guard exits below describe the original development machine, not repository requirements. The machine-specific disk guard has been removed.
+
 Candidate branch: `worktree/dispositor-m1-docket-compiler-stasis-execution`.
 Seeded baseline: `c6661e226d07f4cea83a868d8c58893e7c0171ea`.
 Environment actually tested: Darwin arm64, existing `rustc 1.100.0 (0ef1bc386 2026-11-09)`.

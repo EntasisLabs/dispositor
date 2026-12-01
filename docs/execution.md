@@ -9,9 +9,8 @@ bridge for its default `run` mode.
 
 ## Run locally
 
-Use the repository's jobs=2, debug=0, incremental=false settings. Measure `df -h .`
-and `du -sh target` before builds; stop heavy builds below 10 GiB free or at ~2 GiB
-target. Only clean this checkout's generated target if necessary.
+The repository defaults to jobs=2, debug=0 and incremental=false.
+There is no fixed free-space or target-directory size requirement.
 
 ```sh
 mkdir -p .scratch/tmp

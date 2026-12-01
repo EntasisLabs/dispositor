@@ -1,5 +1,7 @@
 # Combined M1 candidate — verification status
 
+> Historical build-space measurements and guard exits below describe the original development machine, not repository requirements. The machine-specific disk guard has been removed.
+
 This candidate merges the native execution and Grapheme adapter histories and
 wires the existing immutable Grapheme bundle store into the same SDK/host that
 runs Stasis SQLite work. Prior results in [native execution verification](execution-verification.md)

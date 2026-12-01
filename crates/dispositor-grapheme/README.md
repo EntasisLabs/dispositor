@@ -161,7 +161,7 @@ incremental=false, remapped worktree paths. Different compiler versions may
 produce different module bytes: use the checked-in artifacts to prove runtime
 portability, rather than asserting cross-toolchain byte reproducibility.
 
-Targeted checks/tests (single job; keep a disk guard running through codegen/link):
+Targeted checks/tests (single job):
 
 ```sh
 mkdir -p .scratch/tmp

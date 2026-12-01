@@ -1,5 +1,7 @@
 # Adapter candidate verification — 2026-11-30
 
+> Historical build-space measurements and guard exits below describe the original development machine, not repository requirements. The machine-specific disk guard has been removed.
+
 Isolated branch: `worktree/dispositor-m1-grapheme-adapters-revision-binding`.
 Baseline: `c6661e226d07f4cea83a868d8c58893e7c0171ea`.
 Scope: this crate, its test/fixture files, and generated root `Cargo.lock`.

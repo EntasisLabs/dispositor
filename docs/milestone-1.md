@@ -22,6 +22,6 @@ A versioned YAML docket declares a scheduled two-page HTTP poll, a pure pinned G
 
 If a crash-safe handoff or exact module loading needs a reusable missing primitive, report the concrete upstream gap and smallest reproducer before adding any substitute infrastructure.
 
-## Disk guardrails
+## Development scope
 
-Use only the assigned Forge worktree; no nested worktrees, full upstream clones, vendoring, Docker images, alternate Cargo homes, or platform/toolchain installs. Use default Cargo cache, repo build settings, and targeted checks/tests rather than all features or release builds in parallel. Measure free space and `target/` between build steps; pause heavy builds below 10 GiB free or above 2 GiB in the assigned target and report the measurements. If needed clean only your own generated target output. Never remove other projects' worktrees or caches. If broader validation is needed, sequence it with the owner. Do not publish or push.
+Use only the assigned Forge worktree; no nested worktrees, full upstream clones, vendoring, Docker images, alternate Cargo homes, or platform/toolchain installs. Use default Cargo cache, repo build settings, and targeted checks/tests rather than all features or release builds in parallel. If needed clean only your own generated target output. Never remove other projects' worktrees or caches. If broader validation is needed, sequence it with the owner. Do not publish or push.
