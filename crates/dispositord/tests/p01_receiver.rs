@@ -1,11 +1,20 @@
 //! Reproducible P01 loopback demo. Runs actual dispositord children and WASI bundles.
-use axum::{Json, Router, extract::Path as RoutePath, http::StatusCode, routing::post};
+use axum::{
+    Json, Router,
+    extract::Path as RoutePath,
+    http::{StatusCode, header},
+    response::IntoResponse,
+    routing::post,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
@@ -17,8 +26,7 @@ const DIGEST_B: &str = "sha256:daa7fad2c5c55fb60fe80c2e42d118539bf5c1d9b2eeb08fd
 fn cli(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dispositord"));
     cmd.env("DISPOSITOR_BUNDLE_DIR", dir.join("bundles"))
-        .env("DISPOSITOR_MODULE_POLICY", dir.join("policy.json"))
-        .env("NO_PROXY", "127.0.0.1");
+        .env("DISPOSITOR_MODULE_POLICY", dir.join("policy.json"));
     cmd
 }
 fn success(out: std::process::Output) -> Value {
@@ -60,9 +68,16 @@ impl Drop for Host {
         let _ = self.0.wait();
     }
 }
-async fn start(dir: &Path, log: &Path) -> (Host, String) {
+async fn start(dir: &Path, log: &Path, proxy: &str) -> (Host, String) {
     let mut host = Host(
         cli(dir)
+            // Only these host children see the proxy fixture; no bypass list.
+            .env("HTTP_PROXY", proxy)
+            .env("http_proxy", proxy)
+            .env("ALL_PROXY", proxy)
+            .env("all_proxy", proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .arg("run-keryx")
             .arg(dir.join("receiver.json"))
             .arg(dir.join("receiver.db"))
@@ -139,6 +154,21 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     )
     .unwrap();
 
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits = proxy_hits.clone();
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let proxy_server = tokio::spawn(async move {
+        let reject = Router::new().fallback(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::BAD_GATEWAY
+            }
+        });
+        axum::serve(proxy_listener, reject).await.unwrap();
+    });
+
     let observed = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
     let sink = observed.clone();
     let router = Router::new().route(
@@ -151,28 +181,40 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
                 async move {
                     let key = headers["Idempotency-Key"].to_str().unwrap().to_owned();
                     let hold = body["record_id"] == "hold";
+                    let redirect = body["record_id"] == "redirect" && dest == "b";
                     sink.lock().unwrap().push((dest, key, body));
                     // Stall only the warmup delivery, occupying the first host's sole
                     // worker so the actual A record cannot start before the restart.
                     if hold {
                         std::future::pending::<()>().await;
                     }
-                    StatusCode::NO_CONTENT
+                    if redirect {
+                        return (
+                            StatusCode::TEMPORARY_REDIRECT,
+                            [(header::LOCATION, "/redirected")],
+                        )
+                            .into_response();
+                    }
+                    StatusCode::NO_CONTENT.into_response()
                 }
             },
         ),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let package = |reference: &Value, destination: &str| {
+    let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let v6 = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let address_a = v4.local_addr().unwrap().to_string();
+    let address_b = v6.local_addr().unwrap().to_string();
+    let router_v6 = router.clone();
+    let server_a = tokio::spawn(async move { axum::serve(v4, router).await.unwrap() });
+    let server_b = tokio::spawn(async move { axum::serve(v6, router_v6).await.unwrap() });
+    let package = |reference: &Value, address: &str, destination: &str| {
         json!({
             "docket_yaml":DOCKET.replace("127.0.0.1:8091/a", &format!("{address}/{destination}")),
             "binding":{"version":1,"tenant":"fixture","entrypoint": reference["entrypoint"],"bundle_digest": reference["artifact_digest"]}
         })
     };
-    let pa = package(&a, "a");
-    let pb = package(&b, "b");
+    let pa = package(&a, &address_a, "a");
+    let pb = package(&b, &address_b, "b");
     let mut missing = pa.clone();
     missing.as_object_mut().unwrap().remove("binding");
     replace(&path, &missing);
@@ -213,7 +255,8 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
         );
         assert!(
             !view.to_string().contains("LegacyReceiver.dll")
-                && !view.to_string().contains(&address)
+                && !view.to_string().contains(&address_a)
+                && !view.to_string().contains(&address_b)
         );
         assert!(!db.exists());
         view["plan_revision"].clone()
@@ -222,7 +265,7 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     let rev_a = caps(&pa, DIGEST_A);
     assert_ne!(rev_a, rev_b);
     let log = dir.join("first.log");
-    let (host, first) = start(dir, &log).await;
+    let (host, first) = start(dir, &log, &proxy).await;
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
@@ -231,6 +274,11 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     submit(&http, &first, "hold").await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while observed.lock().unwrap().is_empty() {
+        assert_eq!(
+            proxy_hits.load(Ordering::Relaxed),
+            0,
+            "warmup reached proxy"
+        );
         assert!(Instant::now() < deadline, "warmup never reached sink");
         sleep(Duration::from_millis(20)).await;
     }
@@ -289,19 +337,30 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     drop(host); // hard process stop with A still queued; do not rewrite retained plans
 
     let log = dir.join("second.log");
-    let (_host, second) = start(dir, &log).await; // invalid candidate is still on disk
+    let (_host, second) = start(dir, &log, &proxy).await; // invalid candidate is still on disk
     wait_log(&log, "resumed verified active revision").await;
     assert_eq!(inspect(&http, &second).await["active"][0][2], rev_b);
     let new = submit(&http, &second, "new").await;
+    let redirect = submit(&http, &second, "redirect").await;
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let status = inspect(&http, &second).await;
         assert!(!status.to_string().contains("PAYLOAD-SENTINEL"));
         let jobs = status["jobs"].as_array().unwrap();
-        if [&old, &new].iter().all(|id| {
-            jobs.iter().any(|j| {
-                j["causation"] == **id && j["kind"] == "delivery" && j["state"] == "Succeeded"
-            })
+        assert_eq!(
+            proxy_hits.load(Ordering::Relaxed),
+            0,
+            "delivery reached proxy"
+        );
+        if [
+            (&old, "Succeeded"),
+            (&new, "Succeeded"),
+            (&redirect, "DeadLetter"),
+        ]
+        .into_iter()
+        .all(|(id, state)| {
+            jobs.iter()
+                .any(|j| j["causation"] == *id && j["kind"] == "delivery" && j["state"] == state)
         }) {
             break;
         }
@@ -333,5 +392,16 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
             plan.as_str().unwrap()
         );
     }
-    server.abort();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(_, _, body)| body["record_id"] == "redirect")
+            .map(|(dest, _, _)| dest.as_str())
+            .collect::<Vec<_>>(),
+        ["b"],
+        "redirect must not send another request"
+    );
+    server_a.abort();
+    server_b.abort();
+    proxy_server.abort();
 }

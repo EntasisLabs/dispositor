@@ -18,6 +18,7 @@ use stasis::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -29,6 +30,7 @@ pub(crate) struct Engine {
     pub backend: Option<Arc<dyn DurableTransform>>,
     pub blocking: Arc<Semaphore>,
     pub client: reqwest::Client,
+    pub direct_client: reqwest::Client,
     pub options: Options,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -338,9 +340,22 @@ impl Engine {
                     .iter()
                     .find(|x| x.id == destination)
                     .ok_or_else(|| fatal("destination missing from pinned revision"))?;
-                let outcome = match engine
-                    .client
-                    .post(&dest.url)
+                let url = reqwest::Url::parse(&dest.url)
+                    .map_err(|_| fatal("invalid destination URL in pinned revision"))?;
+                // Select transport from the retained URL, not the active docket or
+                // host mode. Proxy discovery must not intercept loopback delivery.
+                let host = url.host_str().unwrap_or_default();
+                let literal = host
+                    .strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .unwrap_or(host);
+                let client = if literal.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+                    &engine.direct_client
+                } else {
+                    &engine.client
+                };
+                let outcome = match client
+                    .post(url)
                     .header("Idempotency-Key", &idempotency_key)
                     .json(&output)
                     .send()

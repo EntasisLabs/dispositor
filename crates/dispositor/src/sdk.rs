@@ -158,11 +158,18 @@ impl Sdk {
         let session = rt.job_store.session();
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_plan(revision TEXT PRIMARY KEY, docket TEXT NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_active(tenant TEXT NOT NULL,integration TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(tenant,integration))",[])?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
+        let http = || {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let client = http()
             .build()
             .map_err(|_| error("HTTP client initialization failed"))?;
+        let direct_client = http()
+            .no_proxy()
+            .build()
+            .map_err(|_| error("direct HTTP client initialization failed"))?;
         let concurrency = options.concurrency;
         let engine = Arc::new(Engine {
             rt: rt.clone(),
@@ -170,6 +177,7 @@ impl Sdk {
             backend,
             blocking: Arc::new(Semaphore::new(concurrency)),
             client,
+            direct_client,
             options,
         });
         rt.register_consumer::<Work, _>(Arc::downgrade(&engine))?;
