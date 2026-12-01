@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/dispositor-core", "crates/dispositor", "crates/dispositord", "crates/dispositor-grapheme", "crates/dispositor-rabbitmq"]
+members = ["crates/dispositor-core", "crates/dispositor", "crates/dispositord", "crates/dispositor-grapheme", "crates/dispositor-rabbitmq", "crates/dispositor-mllp"]
 
 [workspace.package]
 version = "0.1.0"
