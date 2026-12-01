@@ -175,6 +175,9 @@ checks and the exact results that are still outstanding.
 
 ## Run with retained Grapheme/WASM bundles
 
+See the [P02 portable bundle contract and portability test](p02-portable-bundle.md)
+for the exact binary profile, wire format, and artifact hashes.
+
 For this loopback, single-owning-host slice, use a dedicated SQLite DB and a
 persistent bundle directory. The module policy is operator-controlled JSON read
 once on startup: each key is an approved `sha256:<hex>` WASM digest, and each

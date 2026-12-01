@@ -6,6 +6,7 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
+use dispositor_grapheme::sha256;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -55,6 +56,37 @@ fn publish(dir: &Path, revision: &str, digest: &str) -> Value {
     );
     assert_eq!(reference["module_digest"], digest);
     reference
+}
+// Insert bytes as a copied closure would, deliberately bypassing publication.
+// The activation gate must inspect the actual binary, even for an approved digest.
+fn incompatible_closure(dir: &Path) -> (Value, String) {
+    let mut wasm = include_bytes!("../../dispositor-grapheme/fixtures/p02/typed.wasm").to_vec();
+    let exports = wasm
+        .windows(6)
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == b"_start").then_some(i))
+        .collect::<Vec<_>>();
+    let [start] = exports.as_slice() else {
+        panic!("expected one _start export")
+    };
+    wasm[*start..*start + 6].copy_from_slice(b"_other");
+    let blobs = dir.join("bundles/blobs");
+    let put = |bytes: &[u8]| {
+        let digest = sha256(bytes);
+        fs::write(blobs.join(digest.strip_prefix("sha256:").unwrap()), bytes).unwrap();
+        digest
+    };
+    let module_hash = put(&wasm);
+    let mut manifest: Value = serde_json::from_slice(include_bytes!(
+        "../../dispositor-grapheme/fixtures/p02/c.manifest.json"
+    ))
+    .unwrap();
+    manifest["modules"]["core"]["wasm_digest"] = json!(module_hash);
+    let bundle = put(&serde_json::to_vec(&manifest).unwrap());
+    (
+        json!({"entrypoint":"Normalize", "artifact_digest":bundle}),
+        module_hash,
+    )
 }
 fn replace(path: &Path, value: &Value) {
     let tmp = path.with_extension("next");
@@ -148,9 +180,11 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     let policy = dir.join("policy.json");
     let a = publish(dir, "a", DIGEST_A);
     let b = publish(dir, "b", DIGEST_B);
+    let (bad, bad_digest) = incompatible_closure(dir);
+    let bad_digest = bad_digest.as_str();
     fs::write(
         &policy,
-        json!({DIGEST_A:["core.echo"],DIGEST_B:[]}).to_string(),
+        json!({DIGEST_A:["core.echo"],DIGEST_B:[],bad_digest:["core.echo"]}).to_string(),
     )
     .unwrap();
 
@@ -229,13 +263,36 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     assert!(stderr(run()).contains("binding: explicit"));
     replace(&path, &pb);
     assert!(
-        stderr(run()).contains("binding.bundle_digest"),
+        stderr(run()).contains("transform capability denied"),
         "deny missing operation grant before DB creation"
     );
     assert!(!db.exists());
+    // A missing transitive module (with intact manifest and artifact) is terminal
+    // at preflight; approval of its digest does not supply the missing bytes.
+    let blob_a = dir
+        .join("bundles/blobs")
+        .join(DIGEST_A.strip_prefix("sha256:").unwrap());
+    let parked = dir.join("a.parked");
+    fs::rename(&blob_a, &parked).unwrap();
+    replace(&path, &pa);
+    assert!(stderr(run()).contains("missing exact transform revision"));
+    assert!(!db.exists());
+    fs::rename(&parked, &blob_a).unwrap();
+    let mut wrong = pb.clone();
+    wrong["binding"]["entrypoint"] = json!("WrongEntry");
+    replace(&path, &wrong);
+    assert!(stderr(run()).contains("transform permanent failure"));
+    assert!(!db.exists());
+    let bad_package = package(&bad, &address_a, "a");
+    replace(&path, &bad_package);
+    assert!(stderr(run()).contains("transform permanent failure"));
+    assert!(
+        !db.exists(),
+        "wrong command ABI must not open the Stasis ledger"
+    );
     fs::write(
         &policy,
-        json!({DIGEST_A:["core.echo"],DIGEST_B:["core.echo"]}).to_string(),
+        json!({DIGEST_A:["core.echo"],DIGEST_B:["core.echo"],bad_digest:["core.echo"]}).to_string(),
     )
     .unwrap();
 
@@ -285,15 +342,30 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     let old = submit(&http, &first, "old").await;
     replace(&path, &missing);
     wait_log(&log, "binding: explicit Grapheme binding required").await;
-    let mut wrong = pb.clone();
-    wrong["binding"]["entrypoint"] = json!("WrongEntry");
-    replace(&path, &wrong);
-    wait_log(&log, "binding.bundle_digest: cannot verify").await;
     let mut missing_blob = pb.clone();
     missing_blob["binding"]["bundle_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
     replace(&path, &missing_blob);
     wait_log(&log, "missing exact transform revision").await;
-    assert_eq!(inspect(&http, &first).await["active"][0][2], rev_a);
+    let mut bad_reload = bad_package.clone();
+    bad_reload["docket_yaml"] = json!(
+        bad_reload["docket_yaml"]
+            .as_str()
+            .unwrap()
+            .replace("sample", "badabi")
+    );
+    replace(&path, &bad_reload);
+    wait_log(&log, "transform permanent failure").await;
+    assert_eq!(
+        webhook(&http, &first, "badabi", "bad-abi").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let after_bad_reload = inspect(&http, &first).await;
+    assert_eq!(
+        after_bad_reload["active"],
+        json!([["fixture", "sample", rev_a]])
+    );
+    assert_eq!(after_bad_reload["jobs"].as_array().unwrap().len(), 3);
+    assert!(!after_bad_reload["jobs"].to_string().contains("bad-abi"));
     replace(&path, &pb);
     wait_log(&log, &format!("activated {}", rev_b.as_str().unwrap())).await;
     let mut rejected = pb.clone();

@@ -1202,6 +1202,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "wasmparser 0.252.0",
 ]
 
 [[package]]

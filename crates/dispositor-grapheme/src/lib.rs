@@ -7,6 +7,7 @@
 
 pub use dispositor_core as contracts;
 
+mod abi;
 mod bundle;
 mod transform;
 

@@ -11,7 +11,7 @@ use grapheme_sdk::GraphemeEngine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::GRAPHEME_REVISION;
+use crate::{GRAPHEME_REVISION, abi::validate_wasm};
 
 pub(crate) const MAX_BLOB: usize = 16 * 1024 * 1024;
 const MAX_MANIFEST: usize = 64 * 1024;
@@ -233,13 +233,6 @@ fn identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-fn validate_wasm(bytes: &[u8]) -> Result<(), TransformFailure> {
-    if bytes.len() > MAX_BLOB || !bytes.starts_with(b"\0asm\x01\0\0\0") {
-        return Err(permanent("module is not portable WebAssembly v1"));
-    }
-    Ok(())
 }
 
 impl VerifiedBundle {

@@ -1,0 +1,1 @@
+{"schema_version":1,"grapheme_revision":"dadc80fe6435b5c05cbd1d38ccfd736929156738","entrypoint":"Normalize","artifact_digest":"sha256:ceb5ccf4a90e8354f5b5aad929fa3761fecfe57a8b412ec9db1e4751d4289d42","modules":{"core":{"wasm_digest":"sha256:ab0e7883e6c58abd8d34a1ca18f702cc23ccdac68e94204e5045da4d139cd9bf","operations":["echo"]}}}
