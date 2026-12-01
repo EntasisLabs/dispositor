@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
+use dispositor::contracts::keryx;
 use dispositor::{NativeEcho, Options, Sdk, compile_yaml, contracts::ResolvedTransform};
 use dispositor_grapheme::{BundleStore, ExecutionLimits, GraphemeTransform, ModuleBytes};
 use serde::Deserialize;
@@ -108,15 +109,67 @@ fn open(
     Ok(sdk)
 }
 async fn activate_docket(sdk: &Sdk, yaml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if keryx::is_keryx_document(yaml) {
+        return Err(keryx::UNSUPPORTED_M1.into());
+    }
     let plan = compile_yaml(yaml).map_err(io::Error::other)?;
     sdk.activate_single(&plan).await?;
     Ok(plan.revision().0.clone())
 }
+fn docket_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: dispositord docket schema | inspect FILE | validate FILE | compile FILE | preview FILE [RFC3339]";
+    let value = match args {
+        [command] if command == "schema" => serde_json::to_value(keryx::schema())?,
+        [command, path] if command == "inspect" => {
+            serde_json::to_value(keryx::read_yaml(&read_keryx(path)?)?)?
+        }
+        [command, path] if command == "validate" => {
+            keryx::validate(&keryx::read_yaml(&read_keryx(path)?)?)?;
+            json!({"valid": true})
+        }
+        [command, path] if command == "compile" => {
+            // Serialize Plan directly: byte order for the versioned hash is defined
+            // by the compiler, not JSON map order in the CLI.
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&keryx::compile_yaml(&read_keryx(path)?)?)?
+            );
+            return Ok(());
+        }
+        [command, path, rest @ ..] if command == "preview" && rest.len() <= 1 => {
+            let at = rest
+                .first()
+                .map(|at| keryx::parse_preview_time(at))
+                .transpose()?;
+            let plan = keryx::compile_yaml(&read_keryx(path)?)?;
+            let mut budget: usize = 16 * 1024 * 1024;
+            let mut previews = Vec::new();
+            for job in plan.jobs() {
+                let value = serde_json::to_value(job.preview(at)?)?;
+                budget = budget
+                    .checked_sub(serde_json::to_vec(&value)?.len())
+                    .ok_or("docket preview exceeds output byte limit")?;
+                previews.push(value);
+            }
+            json!({"revision": plan.revision(), "jobs": previews})
+        }
+        _ => return Err(USAGE.into()),
+    };
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+fn read_keryx(path: &str) -> io::Result<String> {
+    String::from_utf8(read_bounded(Path::new(path), keryx::MAX_YAML_BYTES)?)
+        .map_err(|_| io::Error::other("docket must be UTF-8"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: dispositord validate|plan DOCKET; inspect DB; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB [127.0.0.1:8080] [workers=4]. run requires DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
+    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB [127.0.0.1:8080] [workers=4]. run requires DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
     match args.get(1).map(String::as_str) {
+        Some("docket") => return docket_cli(&args[2..]),
         Some("validate" | "plan") => {
             let yaml = read_docket(args.get(2).ok_or(usage)?)?;
             let plan = compile_yaml(&yaml).map_err(std::io::Error::other)?;
@@ -172,8 +225,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let concurrency = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(4);
+            let input = read_docket(&file);
+            if input
+                .as_ref()
+                .is_ok_and(|yaml| keryx::is_keryx_document(yaml))
+            {
+                return Err(keryx::UNSUPPORTED_M1.into());
+            }
             let sdk = open(db, concurrency, args[1] == "run-native-fixture")?;
-            let mut previous = match read_docket(&file) {
+            let mut previous = match input {
                 Ok(yaml) => {
                     if let Err(rejected) = activate_docket(&sdk, &yaml).await {
                         if sdk.resume_single().await.is_err() {

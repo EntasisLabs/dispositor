@@ -1,0 +1,68 @@
+# Adapted from upstream examples/dockets/multi-tenant-healthsystem.yaml and
+# dockets/examples/date-variables/{06,08}-*.yaml. All endpoints are inert.
+name: sample-matrix
+version: 1.0.0-rc.1
+type: Poller
+plugin_location: plugins/Sample.dll
+configuration: {region: ignored-for-matrix}
+base_configuration:
+  region: global
+  api: https://source.invalid
+  date: ignored-because-dates-win
+  slot: do-not-materialize
+  tenant_id: not-the-real-id
+  frozen: '${SAMPLE_PROCESS_VAR}'
+date_variables:
+  - {name: Date, offset_expression: -1h, format: unix}
+  - {name: cutoff, offset_expression: -1M, format: yyyy-MM-dd}
+scheduler:
+  cron_expression: '0 */30 * * * *'
+  server:
+    name: fallback
+    address: https://fallback.invalid/{tenant_id}/{endpoint_id}
+    type: sftp
+    authentication:
+      type: oauth2
+      client_id_env: SAMPLE_CLIENT
+      client_secret_env: SAMPLE_SECRET
+      token_url: https://token.invalid
+  pagination: {strategy: cursor}
+tenants:
+  - tenant_id: Alpha
+    display_name: Alpha Facility
+    configuration: {Region: tenant}
+    date_variables: [{name: date, offset_expression: -2h, format: unix}]
+    cron_expression: '0 2 * * SAT'
+  - tenant_id: Beta
+  - tenant_id: Dormant
+    enabled: false
+endpoints:
+  - endpoint_id: Visits
+    display_name: Visits endpoint
+    configuration:
+      region: endpoint
+      base_url: '{api}/{{tenant_id}}/{endpoint_id}/{slot}?region={region}&date={date}&cutoff={cutoff}'
+    date_variables: [{name: DATE, format: unix_ms}]
+    pagination:
+      strategy: offset-limit
+      options: {use_path_parameters: true, page_path_placeholder: slot}
+  - endpoint_id: Labs
+  - endpoint_id: Retired
+    enabled: false
+overrides:
+  - tenant_id: alpha
+    endpoint_id: VISITS
+    configuration: {REGION: override}
+    cron_expression: '0 3 * * 0'
+    pagination: {page_size: 50, max_pages: 30}
+    forwarding:
+      destinations:
+        - {name: alternate, type: http, url: 'https://out.invalid/{tenant_display_name}/{endpoint_display_name}/{frozen}/{missing}'}
+  - {tenant_id: Beta, endpoint_id: Visits, enabled: false}
+  - {tenant_id: Dormant, endpoint_id: Labs, enabled: true}
+  - {tenant_id: Alpha, endpoint_id: Retired, enabled: true}
+forwarding:
+  destinations:
+    - {name: queue, type: rabbitmq, connection_env: SAMPLE_AMQP, exchange: input, topic: sample}
+multi_tenant: {max_parallel_jobs: 8, fail_fast: true, job_start_delay_ms: 500}
+telemetry: {log_level: Debug, metrics: [latency]}

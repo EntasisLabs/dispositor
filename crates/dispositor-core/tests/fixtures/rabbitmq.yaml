@@ -1,0 +1,15 @@
+# Adapted from upstream dockets/examples/rabbitmq-consumer.yaml.
+name: rabbit-spec
+version: 1.0.0
+type: Receiver
+plugin_location: consumer.dll
+receiver:
+  type: rabbitmq
+  queue: example
+  connection_env: SAMPLE_AMQP
+  consumer: {prefetch_count: 50, auto_ack: false, exclusive: false}
+  processing: {mode: async, retry_on_failure: true, max_retries: 3, dead_letter_exchange: example.dlx}
+forwarding:
+  destinations: [{name: output, type: http, url: 'https://out.invalid'}]
+error_handling: {on_failure: requeue, dead_letter_queue: example.dlq, alert_webhook: 'https://alerts.invalid'}
+telemetry: {trace_requests: false, log_level: Warning}

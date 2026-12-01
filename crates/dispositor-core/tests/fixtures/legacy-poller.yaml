@@ -1,0 +1,14 @@
+# Reduced from upstream dockets/examples/poller.yaml (predates current model).
+name: legacy
+version: 1.0.0
+type: poller
+plugin_location: old.dll
+scheduler: {cron_expression: '0 * * * *', timezone: UTC, enabled: true}
+server_information: {name: old, address: 'https://old.invalid', communication_type: http}
+endpoints:
+  - name: patients
+    path: /patients/{date}
+    is_cached: true
+    cached_property: id
+    template_arguments: [{name: date, format: yyyy-MM-dd}]
+forwarding: {destinations: [{name: old, type: http, url: 'https://out.invalid'}]}

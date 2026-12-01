@@ -1,0 +1,1030 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "Authentication": {
+      "additionalProperties": false,
+      "properties": {
+        "client_id_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_secret_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "DateVariable": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "default": "yyyy-MM-dd'T'HH:mm:ss'Z'",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "offset_expression": {
+          "default": "0",
+          "type": "string"
+        },
+        "timezone": {
+          "default": "UTC",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Destination": {
+      "additionalProperties": false,
+      "properties": {
+        "bootstrap_servers": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connection_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exchange": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "partition_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "persistent": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "port": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "routing_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_seconds": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "topic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "type": "object"
+    },
+    "DocketType": {
+      "enum": [
+        "receiver",
+        "poller"
+      ],
+      "type": "string"
+    },
+    "Endpoint": {
+      "additionalProperties": false,
+      "properties": {
+        "configuration": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "date_variables": {
+          "items": {
+            "$ref": "#/definitions/DateVariable"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "endpoint_id": {
+          "type": "string"
+        },
+        "pagination": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Pagination"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "endpoint_id"
+      ],
+      "type": "object"
+    },
+    "ExampleConsumer": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_ack": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "exclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "prefetch_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ExampleErrorHandling": {
+      "additionalProperties": false,
+      "properties": {
+        "alert_webhook": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dead_letter_queue": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "on_failure": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Forwarding": {
+      "additionalProperties": false,
+      "properties": {
+        "destinations": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Destination"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "MultiTenant": {
+      "additionalProperties": false,
+      "properties": {
+        "fail_fast": {
+          "default": false,
+          "type": "boolean"
+        },
+        "job_start_delay_ms": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_parallel_jobs": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Pagination": {
+      "additionalProperties": false,
+      "properties": {
+        "limit_param": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_pages": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "offset_param": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "page_in_path": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "page_param": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_size": {
+          "default": 100,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "start_page": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "strategy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "strategy"
+      ],
+      "type": "object"
+    },
+    "PaginationOverride": {
+      "additionalProperties": false,
+      "properties": {
+        "limit_param": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_pages": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset_param": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "page_in_path": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "page_param": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_size": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start_page": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "strategy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Processing": {
+      "additionalProperties": false,
+      "properties": {
+        "dead_letter_exchange": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_concurrent": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_retries": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "default": "async",
+          "type": "string"
+        },
+        "retry_on_failure": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_seconds": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "RateLimit": {
+      "additionalProperties": false,
+      "properties": {
+        "burst_size": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "requests_per_minute": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Receiver": {
+      "additionalProperties": false,
+      "properties": {
+        "authentication": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Authentication"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "connection_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "consumer": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExampleConsumer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "processing": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Processing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "queue": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "queue_or_topic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rate_limiting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RateLimit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "RetryPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "backoff": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backoff_strategy": {
+          "default": "exponential",
+          "type": "string"
+        },
+        "initial_delay_seconds": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_attempts": {
+          "default": 3,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_delay_seconds": {
+          "default": 60,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Scheduler": {
+      "additionalProperties": false,
+      "properties": {
+        "cron_expression": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "pagination": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Pagination"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "queue": {
+          "default": "default",
+          "type": "string"
+        },
+        "server": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Server"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "May be omitted in a matrix with an effective base_url for each job."
+        },
+        "timeout_seconds": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cron_expression"
+      ],
+      "type": "object"
+    },
+    "Server": {
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "authentication": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Authentication"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "type": {
+          "default": "http",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Telemetry": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "log_level": {
+          "default": "Information",
+          "type": "string"
+        },
+        "metrics": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trace_headers": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "trace_requests": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Tenant": {
+      "additionalProperties": false,
+      "properties": {
+        "configuration": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "cron_expression": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "date_variables": {
+          "items": {
+            "$ref": "#/definitions/DateVariable"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tenant_id"
+      ],
+      "type": "object"
+    },
+    "TenantEndpointOverride": {
+      "additionalProperties": false,
+      "properties": {
+        "configuration": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "cron_expression": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "endpoint_id": {
+          "type": "string"
+        },
+        "forwarding": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Forwarding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pagination": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PaginationOverride"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "endpoint_id",
+        "tenant_id"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "KeryxFlux source declaration, not the M1 executable docket.",
+  "properties": {
+    "base_configuration": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "configuration": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "date_variables": {
+      "items": {
+        "$ref": "#/definitions/DateVariable"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "endpoints": {
+      "items": {
+        "$ref": "#/definitions/Endpoint"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "error_handling": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ExampleErrorHandling"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Example-only declaration, not a modeled upstream behavior."
+    },
+    "forwarding": {
+      "$ref": "#/definitions/Forwarding"
+    },
+    "multi_tenant": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MultiTenant"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "name": {
+      "type": "string"
+    },
+    "overrides": {
+      "items": {
+        "$ref": "#/definitions/TenantEndpointOverride"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "pagination": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Pagination"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Older date examples put pagination here. Scheduler pagination wins."
+    },
+    "plugin_location": {
+      "description": "Historical CLR library path. Never opened or loaded.",
+      "type": "string"
+    },
+    "receiver": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Receiver"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "scheduler": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Scheduler"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "telemetry": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Telemetry"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tenants": {
+      "items": {
+        "$ref": "#/definitions/Tenant"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "type": {
+      "$ref": "#/definitions/DocketType"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "forwarding",
+    "name",
+    "plugin_location",
+    "type",
+    "version"
+  ],
+  "title": "Docket",
+  "type": "object"
+}

@@ -1,0 +1,27 @@
+# Adapted from upstream dockets/examples/http-receiver.yaml with inert URLs.
+name: specimen-receiver
+version: 1.0.0
+type: receiver
+plugin_location: plugins/Specimen.dll
+receiver:
+  type: http
+  endpoint: /ingress/{environment}
+  port: 8080
+  authentication: {type: api_key, header: X-API-Key, secret_env: SAMPLE_API_KEY}
+  processing: {}
+  rate_limiting: {enabled: true, requests_per_minute: 200, burst_size: 10}
+configuration: {environment: sample}
+forwarding:
+  destinations:
+    - name: service
+      type: http
+      url: https://receiver.invalid/{environment}
+      method: PUT
+      headers: {Authorization: 'Bearer ${SAMPLE_TOKEN}'}
+      retry_policy: {}
+    - name: event-log
+      type: kafka
+      bootstrap_servers: kafka.invalid:9092
+      topic: specimens
+      partition_key: specimen_id
+telemetry: {}

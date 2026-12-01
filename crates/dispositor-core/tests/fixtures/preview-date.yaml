@@ -1,0 +1,20 @@
+# Adapted from upstream dockets/examples/date-variables/{01,07}-*.yaml.
+name: dates-and-path
+version: 1.0.0
+type: poller
+plugin_location: plugins/Example.dll
+configuration: {page_number: overridden-by-pagination, env: dev}
+date_variables:
+  - {name: time, offset_expression: +2h, timezone: America/New_York, format: "yyyy-MM-dd'T'HH:mm:sszzz"}
+scheduler:
+  cron_expression: '0 * * * *'
+  server:
+    name: path
+    address: 'https://source.invalid/{{env}}/{page_number}?since={{time}}'
+pagination:
+  strategy: page-based
+  options: {page_param: page_number, page_in_path: true, start_page: 1}
+forwarding:
+  destinations:
+    - {name: example, type: http, url: 'https://out.invalid/{time}', retry_policy: {backoff: linear}}
+telemetry: {enabled: true, trace_headers: true}
