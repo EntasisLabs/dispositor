@@ -1,0 +1,10 @@
+version: 1
+tenant: fixture
+integration: rabbitmq-ingress
+webhook: true
+transform:
+  entrypoint: echo
+  artifact_digest: fixture-a
+destinations:
+  - id: unused-loopback
+    url: http://127.0.0.1:1/unused

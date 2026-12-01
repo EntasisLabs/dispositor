@@ -1,0 +1,18 @@
+[package]
+name = "dispositor-rabbitmq"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dispositor = { path = "../dispositor" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+lapin = { version = "=4.13.0", default-features = false, features = ["tokio", "rustls--ring", "rustls-webpki-roots-certs"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+rusqlite = "0.37"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
