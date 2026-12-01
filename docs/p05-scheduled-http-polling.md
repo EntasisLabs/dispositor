@@ -20,7 +20,7 @@ A page resolves its retained executable revision and uses the durable Stasis job
 
 This is distinct from Stasis's **recurring enqueue/advance crash window**: at the locked Stasis pin `c40adec2007c5dacf4fc46151d63f7e514195349`, `src/application/runtime/store_runtime.rs::materialize_recurring` enqueues first, then saves the next cadence in a separate write. Its recurring enqueue key uses the materialization time. A crash between writes can permit another run at a later tick; the per-run page fence does not deduplicate those distinct runs. P05 does not alter upstream Stasis or claim atomic occurrence creation.
 
-For P06, source policy/decoding is separate from the `Work::Page` dispatch and fenced `stage_child` handoff. The envelope already carries run identity, page index and cursor. A new continuation strategy can keep those identities and atomically stage its next page with its records; it must explicitly define and verify bounds, next-request policy and replay semantics. P05 does not enable those strategies.
+For [the P06 extension](p06-http-pagination.md), source policy/decoding is separate from the `Work::Page` dispatch and fenced `stage_child` handoff. The envelope already carries run identity, page index and cursor. A new continuation strategy can keep those identities and atomically stage its next page with its records; it must explicitly define and verify bounds, next-request policy and replay semantics. P05 does not enable those strategies.
 
 ## Evidence: source versus execution
 

@@ -321,3 +321,6 @@ async fn compiled_poller_renews_lease_while_source_is_in_flight() {
     assert_eq!(source.sink.load(Ordering::SeqCst), 2);
     server.abort();
 }
+
+#[path = "p06.rs"]
+mod p06;

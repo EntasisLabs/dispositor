@@ -3,6 +3,7 @@ use crate::{
         DeliveryOutcome, PlanRevision, ResolvedTransform, Transform, TransformFailureKind,
         TransformInvocation,
     },
+    pagination,
     sdk::{DurableTransform, Options, key, transform_error},
 };
 use dispositor_core::docket::http_forwarding::{Method, Retry, Scheme};
@@ -45,6 +46,8 @@ pub(crate) enum Work {
         revision: String,
         run: Option<String>,
         cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<pagination::Checkpoint>,
         page: u32,
     },
     Record {
@@ -91,9 +94,12 @@ struct Page {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
+pub(crate) struct Record {
     id: String,
     payload: Value,
+}
+fn compiled_page_id(revision: &str, run: &str, page: u32) -> String {
+    key(&["compiled-page", revision, run, &page.to_string()])
 }
 fn fatal(s: &str) -> JobConsumeError {
     JobConsumeError::Fatal(s.into())
@@ -117,17 +123,16 @@ impl Engine {
         }
         Ok(bytes)
     }
-    /// Host-owned request/response seam: future strategies supply page targets
-    /// and interpret responses here, not in the fenced child publication path.
+    /// Send only the target already validated by the page consumer.
     async fn fetch_page(
         &self,
         plan: &crate::IntegrationPlan,
         url: &str,
         cursor: Option<&str>,
-    ) -> JobResult<Page> {
+    ) -> JobResult<reqwest::Response> {
         let mut request = if let Some(source) = plan.http_source() {
             // Retained compiled plans revalidate literal loopback on decode.
-            // P05 never applies credentials to a continuation or a redirect.
+            // The consumer validates the compiled target before credential lookup.
             if cursor.is_some() {
                 return Err(fatal("compiled source does not support continuations"));
             }
@@ -162,8 +167,7 @@ impl Engine {
                 fatal("poll permanent rejection")
             });
         }
-        serde_json::from_slice(&self.body(response).await?)
-            .map_err(|_| fatal("invalid poll response"))
+        Ok(response)
     }
 
     async fn stage(
@@ -220,9 +224,9 @@ impl Engine {
                 revision,
                 run,
                 cursor,
+                checkpoint,
                 page,
             } => {
-                let run = run.unwrap_or_else(|| ctx.job_id.clone());
                 let poll = d
                     .poll
                     .as_ref()
@@ -230,6 +234,30 @@ impl Engine {
                 if page >= poll.max_pages {
                     return Err(fatal("page limit exceeded"));
                 }
+                let source = plan.http_source();
+                let strategy = source.and_then(|source| source.pagination.as_ref());
+                let run = if source.is_some() {
+                    match (page, run, &cursor, strategy, &checkpoint) {
+                        (0, None, None, _, None) => ctx.job_id.clone(),
+                        (1.., Some(run), None, Some(_), _)
+                            if ctx.job_id == compiled_page_id(&revision, &run, page) =>
+                        {
+                            run
+                        }
+                        _ => return Err(fatal("invalid compiled page checkpoint")),
+                    }
+                } else {
+                    if checkpoint.is_some() {
+                        return Err(fatal("unexpected compiled page checkpoint"));
+                    }
+                    run.unwrap_or_else(|| ctx.job_id.clone())
+                };
+                let target = strategy
+                    .map(|strategy| {
+                        pagination::target(strategy, &poll.url, page, checkpoint.as_ref())
+                    })
+                    .transpose()
+                    .map_err(fatal)?;
                 if engine.pending().await? + poll.max_records_per_page + 1
                     > engine.options.max_pending
                 {
@@ -254,30 +282,67 @@ impl Engine {
                 } else {
                     None
                 };
-                let page_data = engine
-                    .fetch_page(&plan, &poll.url, cursor.as_deref())
+                let response = engine
+                    .fetch_page(
+                        &plan,
+                        target.as_ref().map_or(&poll.url, reqwest::Url::as_str),
+                        cursor.as_deref(),
+                    )
                     .await?;
-                if page_data.records.len() > poll.max_records_per_page {
+                let headers = strategy.map(|_| response.headers().clone());
+                let bytes = engine.body(response).await?;
+                let (records, next_cursor, advance) = if let Some((strategy, url)) =
+                    strategy.zip(target.as_ref())
+                {
+                    let (records, advance) = pagination::decode(
+                        strategy,
+                        pagination::Current {
+                            base: &poll.url,
+                            page,
+                            url,
+                            checkpoint: checkpoint.as_ref(),
+                            headers: headers.as_ref().expect("compiled paging response headers"),
+                        },
+                        &bytes,
+                    )
+                    .map_err(fatal)?;
+                    (records, None, advance)
+                } else {
+                    let data: Page = serde_json::from_slice(&bytes)
+                        .map_err(|_| fatal("invalid poll response"))?;
+                    if data
+                        .next_cursor
+                        .as_ref()
+                        .is_some_and(|s| s.len() > 2048 || Some(s) == cursor.as_ref())
+                    {
+                        return Err(fatal("invalid or non-advancing cursor"));
+                    }
+                    (data.records, data.next_cursor, pagination::Advance::Stop)
+                };
+                if records.len() > poll.max_records_per_page {
                     return Err(fatal("page record bound exceeded"));
                 }
-                if page_data
-                    .next_cursor
-                    .as_ref()
-                    .is_some_and(|s| s.len() > 2048 || Some(s) == cursor.as_ref())
-                {
-                    return Err(fatal("invalid or non-advancing cursor"));
-                }
-                if page_data.next_cursor.is_some() && page + 1 >= poll.max_pages {
+                let has_next =
+                    !matches!(&advance, pagination::Advance::Stop) || next_cursor.is_some();
+                if has_next && page + 1 >= poll.max_pages {
                     return Err(fatal("page bound reached before end"));
                 }
                 let mut seen = HashSet::new();
-                for r in &page_data.records {
+                for r in &records {
                     if r.id.is_empty() || r.id.len() > 256 || !seen.insert(&r.id) {
                         return Err(fatal("invalid or duplicate page record id"));
                     }
                 }
-                let count = page_data.records.len();
-                for r in page_data.records {
+                if strategy.is_some() && page != 0 {
+                    for r in &records {
+                        let id = key(&["record", &revision, &run, &r.id]);
+                        if engine.rt.job_store.get(&id).await?.is_some() {
+                            return Err(fatal("duplicate record across poll pages"));
+                        }
+                    }
+                }
+                let count = records.len();
+                for r in records {
                     let id = key(&["record", &revision, &run, &r.id]);
                     engine
                         .stage(
@@ -294,15 +359,23 @@ impl Engine {
                         )
                         .await?;
                 }
-                if let Some(cursor) = page_data.next_cursor {
+                if has_next {
+                    let id = match &next_cursor {
+                        Some(cursor) => key(&["page", &revision, &run, cursor]),
+                        None => compiled_page_id(&revision, &run, page + 1),
+                    };
                     engine
                         .stage(
                             &ctx,
-                            key(&["page", &revision, &run, &cursor]),
+                            id,
                             Work::Page {
                                 revision,
                                 run: Some(run.clone()),
-                                cursor: Some(cursor),
+                                cursor: next_cursor,
+                                checkpoint: match advance {
+                                    pagination::Advance::Dynamic(next) => Some(next),
+                                    _ => None,
+                                },
                                 page: page + 1,
                             },
                             &run,
@@ -310,7 +383,7 @@ impl Engine {
                         )
                         .await?;
                 }
-                // Returning success commits *all* children, next cursor and parent atomically.
+                // Returning success commits *all* children, next checkpoint and parent atomically.
                 Ok(json!({"stage":"page","records_admitted":count,"page":page}))
             }
             Work::Record {

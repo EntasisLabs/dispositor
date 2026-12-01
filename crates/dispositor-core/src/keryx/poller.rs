@@ -1,5 +1,5 @@
 //! One compiled scheduled HTTP source. No interpretation of CLR paths or
-//! discarded declarations, and no pagination strategies in P05.
+//! discarded declarations; only bounded, revision-pinned pagination.
 use super::{
     Authentication, Docket, DocketType, Ingress, Plan, ReceiverBinding, Scheduler, Server,
     SpecError,
@@ -8,7 +8,8 @@ use super::{
     },
 };
 use crate::docket::{
-    self, HttpPoll, IntegrationPlan, http_forwarding, http_source::HttpSourcePolicy,
+    self, HttpPoll, IntegrationPlan, http_forwarding,
+    http_source::{HttpSourcePolicy, OffsetMode, Pagination, offset_path},
 };
 
 const MAX_RECORDS: usize = 100;
@@ -101,7 +102,7 @@ pub fn lower_poller(
     } = scheduler
         .as_ref()
         .ok_or_else(|| invalid("scheduler", "required"))?;
-    absent!(pagination => "scheduler.pagination", timeout_seconds => "scheduler.timeout_seconds");
+    absent!(timeout_seconds => "scheduler.timeout_seconds");
     if *enabled == Some(false) {
         return Err(invalid(
             "scheduler.enabled",
@@ -144,7 +145,8 @@ pub fn lower_poller(
     if kind != "http" {
         return Err(invalid("scheduler.server.type", "expected http"));
     }
-    if !local_http_url(address_template) || address_template.contains('$') {
+    let (pagination, max_pages) = lower_pagination(pagination.as_ref())?;
+    if !source_url(address_template, pagination.as_ref()) {
         return Err(invalid(
             "scheduler.server.address",
             "expected literal loopback HTTP URL without templates, credentials, query or fragment",
@@ -177,7 +179,7 @@ pub fn lower_poller(
         poll: Some(HttpPoll {
             url: address_template.clone(),
             schedule,
-            max_pages: 1,
+            max_pages,
             max_records_per_page: MAX_RECORDS,
         }),
         webhook: false,
@@ -187,10 +189,130 @@ pub fn lower_poller(
         p.with_http_source(HttpSourcePolicy {
             timeout_seconds,
             authentication,
+            pagination,
         })
     })
     .and_then(|p| p.with_http_forwarding(policies))
     .map_err(SpecError)
+}
+
+fn lower_pagination(
+    declaration: Option<&super::Pagination>,
+) -> Result<(Option<Pagination>, u32), SpecError> {
+    let Some(p) = declaration else {
+        return Ok((None, 1));
+    };
+    let path = "scheduler.pagination";
+    if !(1..=100).contains(&p.page_size) || !(1..=100).contains(&p.max_pages) {
+        return Err(invalid(
+            path,
+            "page_size and explicit max_pages must be in 1..=100",
+        ));
+    }
+    if p.page_in_path.is_some()
+        || p.start_page.is_some()
+        || p.page_param.is_some()
+        || p.offset_param.is_some()
+        || p.limit_param.is_some()
+    {
+        return Err(invalid(path, "preview-only fields are not executable"));
+    }
+    if p.strategy.eq_ignore_ascii_case("link-header") {
+        if p.options
+            .as_ref()
+            .is_some_and(|options| !options.is_empty())
+        {
+            return Err(invalid(path, "link-header uses the standard Link header"));
+        }
+        return Ok((
+            Some(Pagination::LinkHeader { size: p.page_size }),
+            p.max_pages,
+        ));
+    }
+    if p.strategy.eq_ignore_ascii_case("cursor") {
+        let mut nested = false;
+        for (key, value) in p.options.iter().flatten() {
+            match (key.as_str(), value.as_str()) {
+                ("paging_object_path", "paging") => nested = true,
+                ("paging_object_path", "") => nested = false,
+                _ => return Err(invalid(path, "unsupported cursor option or value")),
+            }
+        }
+        return Ok((
+            Some(Pagination::Cursor {
+                size: p.page_size,
+                nested,
+            }),
+            p.max_pages,
+        ));
+    }
+    let opts = p.options.as_ref();
+    let mut mode = OffsetMode::Offset;
+    let mut path_parameters = false;
+    let mut zero_based = None;
+    if !p.strategy.eq_ignore_ascii_case("offset-limit") {
+        return Err(invalid(path, "unsupported executable strategy"));
+    }
+    for (key, value) in opts.into_iter().flatten() {
+        match (key.as_str(), value.as_str()) {
+            ("mode", "offset") => mode = OffsetMode::Offset,
+            ("mode", "page") => mode = OffsetMode::PageOne,
+            ("use_path_parameters", "true") => path_parameters = true,
+            ("use_path_parameters", "false") => path_parameters = false,
+            ("zero_based_pages", "true") => zero_based = Some(true),
+            ("zero_based_pages", "false") => zero_based = Some(false),
+            _ => return Err(invalid(path, "unsupported strategy option or value")),
+        }
+    }
+    if let Some(zero_based) = zero_based {
+        if matches!(mode, OffsetMode::Offset) {
+            return Err(invalid(path, "zero_based_pages requires page mode"));
+        }
+        if zero_based {
+            mode = OffsetMode::PageZero;
+        }
+    }
+    Ok((
+        Some(Pagination::OffsetLimit {
+            size: p.page_size,
+            mode,
+            path: path_parameters,
+        }),
+        p.max_pages,
+    ))
+}
+
+fn source_url(raw: &str, pagination: Option<&Pagination>) -> bool {
+    if raw.contains('$') {
+        return false;
+    }
+    match pagination {
+        Some(Pagination::OffsetLimit { size, mode, path }) => {
+            raw.len() <= 2048
+                && (1..=100).contains(size)
+                && if *path {
+                    offset_path(raw, *mode, 0, *size).is_some_and(|url| {
+                        // No normalized-away segments in a credential-scoped template.
+                        local_http_url(&url)
+                            && url::Url::parse(&url).is_ok_and(|parsed| {
+                                url.strip_prefix("http://")
+                                    .and_then(|s| s.find('/').map(|i| &s[i..]))
+                                    == Some(parsed.path())
+                            })
+                    })
+                } else {
+                    local_http_url(raw)
+                }
+        }
+        Some(Pagination::Cursor { size, .. } | Pagination::LinkHeader { size }) => {
+            (1..=100).contains(size) && bounded_source_url(raw)
+        }
+        None => local_http_url(raw),
+    }
+}
+
+fn bounded_source_url(raw: &str) -> bool {
+    raw.len() <= 2048 && local_http_url(raw)
 }
 
 fn lower_auth(auth: &Authentication) -> Result<Option<http_forwarding::Authentication>, SpecError> {
@@ -255,15 +377,15 @@ pub fn validate_poller_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
     };
     if d.webhook
         || plan.http_receiver().is_some()
-        || poll.max_pages != 1
+        || (source.pagination.is_none() && poll.max_pages != 1)
         || poll.max_records_per_page != MAX_RECORDS
     {
         return Err(invalid(
             "scheduler",
-            "expected a single page poller without receiver",
+            "expected a bounded poller without receiver",
         ));
     }
-    if !local_http_url(&poll.url) || poll.url.contains('$') {
+    if !source_url(&poll.url, source.pagination.as_ref()) {
         return Err(invalid(
             "scheduler.server.address",
             "expected literal loopback HTTP URL",
