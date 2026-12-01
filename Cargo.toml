@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/dispositor-core", "crates/dispositor", "crates/dispositord", "crates/dispositor-grapheme"]
+members = ["crates/dispositor-core", "crates/dispositor", "crates/dispositord", "crates/dispositor-grapheme", "crates/dispositor-grpc"]
 
 [workspace.package]
 version = "0.1.0"
