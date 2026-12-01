@@ -5,7 +5,9 @@ mod execution;
 mod receiver;
 mod sdk;
 pub use receiver::{ReceiverCandidate, ReceiverCapabilities, WasmCapability};
-pub use sdk::{DurableTransform, Inspection, JobInspection, NativeEcho, Options, Sdk};
+pub use sdk::{
+    DurableTransform, Inspection, JobInspection, NativeEcho, Options, ReceiverAdmissionError, Sdk,
+};
 
 #[cfg(test)]
 mod tests;

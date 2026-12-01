@@ -45,7 +45,7 @@ impl ReceiverCandidate {
         })
     }
 
-    pub(crate) fn plan(&self) -> &IntegrationPlan {
+    pub fn plan(&self) -> &IntegrationPlan {
         &self.plan
     }
 

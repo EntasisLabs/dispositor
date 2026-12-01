@@ -1,5 +1,8 @@
-//! P01 lowering only. No I/O and no interpretation of the CLR path.
-use super::{Destination, Docket, DocketType, Forwarding, Ingress, Plan, Receiver, SpecError};
+//! P01/P03 lowering only. No I/O and no interpretation of the CLR path.
+use super::{
+    Authentication, Destination, Docket, DocketType, Forwarding, Ingress, Plan, Receiver, SpecError,
+};
+use crate::docket::http_receiver::{ApiKey, HttpReceiverPolicy, Processing, Rate};
 use crate::docket::{self, HttpDestination, IntegrationPlan, TransformRef};
 use serde::Deserialize;
 use url::{Host, Url};
@@ -22,7 +25,7 @@ fn invalid(path: &str, reason: &str) -> SpecError {
 macro_rules! absent {
     ($($value:ident => $path:literal),* $(,)?) => {$({
         if $value.is_some() {
-            return Err(invalid($path, "not supported by the P01 receiver"));
+            return Err(invalid($path, "not supported by the compiled HTTP receiver"));
         }
     })*};
 }
@@ -85,8 +88,7 @@ pub fn lower_receiver(
         return Err(invalid("receiver.type", "expected http"));
     }
     absent!(queue_or_topic => "receiver.queue_or_topic", port => "receiver.port",
-        authentication => "receiver.authentication", rate_limiting => "receiver.rate_limiting",
-        processing => "receiver.processing", connection_env => "receiver.connection_env",
+        connection_env => "receiver.connection_env",
         queue => "receiver.queue", consumer => "receiver.consumer");
 
     let Forwarding { destinations } = &job.forwarding;
@@ -206,7 +208,83 @@ pub fn lower_receiver(
     })
     .map_err(|_| invalid("receiver", "invalid lowered M1 plan"))?;
     validate_receiver_plan(&lowered)?;
-    Ok(lowered)
+    if authentication.is_none() && rate_limiting.is_none() && processing.is_none() {
+        return Ok(lowered);
+    }
+    let mut policy = HttpReceiverPolicy::default();
+    if let Some(auth) = authentication {
+        let Authentication {
+            kind,
+            header,
+            secret_env,
+            token_url,
+            client_id_env,
+            client_secret_env,
+            token,
+            scope,
+        } = auth;
+        if !matches!(kind.as_str(), "none" | "api_key") {
+            return Err(invalid(
+                "receiver.authentication.type",
+                "only none and api_key are supported",
+            ));
+        }
+        absent!(token_url => "receiver.authentication.token_url",
+            client_id_env => "receiver.authentication.client_id_env",
+            client_secret_env => "receiver.authentication.client_secret_env",
+            token => "receiver.authentication.token", scope => "receiver.authentication.scope");
+        if kind == "api_key" {
+            policy.api_key = Some(ApiKey {
+                header: header
+                    .as_deref()
+                    .unwrap_or("X-API-Key")
+                    .to_ascii_lowercase(),
+                reference: secret_env.clone().ok_or_else(|| {
+                    invalid(
+                        "receiver.authentication.secret_env",
+                        "local reference required",
+                    )
+                })?,
+            });
+        } else {
+            absent!(header => "receiver.authentication.header", secret_env => "receiver.authentication.secret_env");
+        }
+    }
+    if let Some(rate) = rate_limiting {
+        if rate.enabled {
+            policy.rate = Some(Rate {
+                requests_per_minute: rate.requests_per_minute,
+                burst_size: rate.burst_size,
+            });
+        } else if rate.requests_per_minute != 0 || rate.burst_size != 0 {
+            return Err(invalid(
+                "receiver.rate_limiting.enabled",
+                "must be true when limits are supplied",
+            ));
+        }
+    }
+    if let Some(p) = processing {
+        if p.mode != "async" {
+            return Err(invalid(
+                "receiver.processing.mode",
+                "only durable async admission is supported",
+            ));
+        }
+        let super::Processing {
+            mode: _,
+            timeout_seconds,
+            max_concurrent,
+            retry_on_failure,
+            max_retries,
+            dead_letter_exchange,
+        } = p;
+        absent!(retry_on_failure => "receiver.processing.retry_on_failure", max_retries => "receiver.processing.max_retries", dead_letter_exchange => "receiver.processing.dead_letter_exchange");
+        policy.processing = Processing {
+            timeout_seconds: *timeout_seconds,
+            max_concurrent: *max_concurrent,
+        };
+    }
+    lowered.with_http_receiver(policy).map_err(SpecError)
 }
 
 /// Check the supported runtime shape when resuming a retained M1 plan.
@@ -299,15 +377,8 @@ mod tests {
             (format!("{YAML}configuration: {{}}\n"), "configuration"),
             (format!("{YAML}telemetry: {{}}\n"), "telemetry"),
             (
-                YAML.replace(
-                    "  endpoint:",
-                    "  rate_limiting: {enabled: false}\n  endpoint:",
-                ),
-                "receiver.rate_limiting",
-            ),
-            (
                 YAML.replace("  endpoint:", "  processing: {mode: sync}\n  endpoint:"),
-                "receiver.processing",
+                "receiver.processing.mode",
             ),
             (
                 YAML.replace("/webhooks/fixture/sample", "/receive/sample"),
@@ -348,6 +419,93 @@ mod tests {
                 .to_string();
             assert!(fail.starts_with(&format!("{path}:")), "{fail}");
             assert!(!fail.contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn p03_policy_is_revisioned_redacted_and_fails_closed() {
+        let lower = |fields: &str| {
+            let text = YAML.replace("  endpoint:", &format!("{fields}  endpoint:"));
+            lower_receiver(
+                &super::super::compile_yaml(&text).unwrap(),
+                Some(&binding()),
+            )
+        };
+        let legacy = lower("").unwrap();
+        assert!(legacy.http_receiver().is_none());
+        let public =
+            lower("  authentication: {type: none}\n  rate_limiting: {enabled: false}\n").unwrap();
+        assert!(public.http_receiver().unwrap().api_key.is_none());
+        let secured = lower("  authentication: {type: api_key, header: X-Hook-Key, secret_env: HOOK_KEY}\n  processing: {mode: async, timeout_seconds: 2, max_concurrent: 8}\n").unwrap();
+        assert_ne!(legacy.revision(), secured.revision());
+        assert_eq!(
+            secured
+                .http_receiver()
+                .unwrap()
+                .api_key
+                .as_ref()
+                .unwrap()
+                .header,
+            "x-hook-key"
+        );
+        for plan in [legacy, secured] {
+            let retained = docket::decode_retained(&plan.canonical_json()).unwrap();
+            assert_eq!(retained.revision(), plan.revision());
+            assert_eq!(retained.canonical_json(), plan.canonical_json());
+        }
+        for (fields, path) in [
+            (
+                "authentication: {type: basic}",
+                "receiver.authentication.type",
+            ),
+            (
+                "authentication: {type: oauth2}",
+                "receiver.authentication.type",
+            ),
+            (
+                "authentication: {type: api_key, token: NEVER-ECHO}",
+                "receiver.authentication.token",
+            ),
+            (
+                "authentication: {type: api_key, header: Host, secret_env: HOOK_KEY}",
+                "receiver.authentication.header",
+            ),
+            (
+                "authentication: {type: api_key, secret_env: 'inline-NEVER-ECHO!'}",
+                "receiver.authentication.secret_env",
+            ),
+            (
+                "authentication: {type: none, secret_env: HOOK_KEY}",
+                "receiver.authentication.secret_env",
+            ),
+            (
+                "rate_limiting: {enabled: true, burst_size: 1}",
+                "receiver.rate_limiting.requests_per_minute",
+            ),
+            (
+                "rate_limiting: {enabled: true, requests_per_minute: 1, burst_size: 1001}",
+                "receiver.rate_limiting.burst_size",
+            ),
+            (
+                "rate_limiting: {enabled: false, burst_size: 1}",
+                "receiver.rate_limiting.enabled",
+            ),
+            (
+                "processing: {timeout_seconds: 301}",
+                "receiver.processing.timeout_seconds",
+            ),
+            (
+                "processing: {max_concurrent: 65}",
+                "receiver.processing.max_concurrent",
+            ),
+            (
+                "processing: {retry_on_failure: true}",
+                "receiver.processing.retry_on_failure",
+            ),
+        ] {
+            let failure = lower(&format!("  {fields}\n")).unwrap_err().to_string();
+            assert!(failure.starts_with(&format!("{path}:")), "{failure}");
+            assert!(!failure.contains("NEVER-ECHO"));
         }
     }
 

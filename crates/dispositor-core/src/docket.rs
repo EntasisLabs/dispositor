@@ -1,5 +1,8 @@
 //! Strict version-one docket compilation; contains no engine or persistence types.
+pub mod http_receiver;
+
 use crate::{PlanRevision, ResolvedTransform};
+use http_receiver::HttpReceiverPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, str::FromStr};
@@ -51,6 +54,7 @@ pub struct HttpDestination {
 pub struct IntegrationPlan {
     docket: Docket,
     revision: PlanRevision,
+    http_receiver: Option<HttpReceiverPolicy>,
 }
 impl IntegrationPlan {
     pub fn docket(&self) -> &Docket {
@@ -59,10 +63,55 @@ impl IntegrationPlan {
     pub fn revision(&self) -> &PlanRevision {
         &self.revision
     }
+    pub fn http_receiver(&self) -> Option<&HttpReceiverPolicy> {
+        self.http_receiver.as_ref()
+    }
     pub fn canonical_json(&self) -> String {
-        serde_json::to_string(&self.docket).expect("serializable docket")
+        self.canonical().expect("serializable docket")
+    }
+    fn canonical(&self) -> serde_json::Result<String> {
+        match &self.http_receiver {
+            None => serde_json::to_string(&self.docket),
+            Some(policy) => serde_json::to_string(&ReceiverPlan {
+                docket: &self.docket,
+                http_receiver: policy,
+            }),
+        }
+    }
+    pub(crate) fn with_http_receiver(mut self, policy: HttpReceiverPolicy) -> Result<Self, String> {
+        policy.validate()?;
+        self.http_receiver = Some(policy);
+        self.rehash()?;
+        Ok(self)
+    }
+    fn rehash(&mut self) -> Result<(), String> {
+        let bytes = self
+            .canonical()
+            .map_err(|_| "canonical serialization failed")?;
+        self.revision = PlanRevision(format!("sha256:{:x}", Sha256::digest(bytes.as_bytes())));
+        Ok(())
     }
 }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiverPlan<D, P> {
+    docket: D,
+    http_receiver: P,
+}
+
+/// Ledger-only decoder; ordinary M1 YAML continues to accept only `Docket`.
+/// The caller must check the returned revision against the retained hash.
+pub fn decode_retained(json: &str) -> Result<IntegrationPlan, String> {
+    if let Ok(old) = serde_json::from_str::<Docket>(json) {
+        return compile(old);
+    }
+    let wrapper: ReceiverPlan<Docket, HttpReceiverPolicy> =
+        serde_json::from_str(json).map_err(|_| "corrupt plan revision")?;
+    let plan = compile(wrapper.docket)?.with_http_receiver(wrapper.http_receiver)?;
+    crate::keryx::validate_receiver_plan(&plan).map_err(|e| e.to_string())?;
+    Ok(plan)
+}
+
 pub fn compile_yaml(yaml: &str) -> Result<IntegrationPlan, String> {
     let docket: Docket = serde_yaml::from_str(yaml)
         .map_err(|_| "invalid docket YAML or unknown field".to_owned())?;
@@ -118,9 +167,13 @@ pub fn compile(docket: Docket) -> Result<IntegrationPlan, String> {
             return Err("invalid or duplicate destination".into());
         }
     }
-    let bytes = serde_json::to_vec(&docket).map_err(|_| "canonical serialization failed")?;
-    let revision = PlanRevision(format!("sha256:{:x}", Sha256::digest(bytes)));
-    Ok(IntegrationPlan { docket, revision })
+    let mut plan = IntegrationPlan {
+        docket,
+        revision: PlanRevision(String::new()),
+        http_receiver: None,
+    };
+    plan.rehash()?;
+    Ok(plan)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Reproducible P01 loopback demo. Runs actual dispositord children and WASI bundles.
+//! Reproducible compiled-receiver loopback demos. Runs actual dispositord children and WASI bundles.
 use axum::{
     Json, Router,
     extract::Path as RoutePath,
@@ -101,8 +101,12 @@ impl Drop for Host {
     }
 }
 async fn start(dir: &Path, log: &Path, proxy: &str) -> (Host, String) {
+    let mut cmd = cli(dir);
+    start_with(&mut cmd, dir, log, proxy).await
+}
+async fn start_with(cmd: &mut Command, dir: &Path, log: &Path, proxy: &str) -> (Host, String) {
     let mut host = Host(
-        cli(dir)
+        cmd
             // Only these host children see the proxy fixture; no bypass list.
             .env("HTTP_PROXY", proxy)
             .env("http_proxy", proxy)
@@ -357,7 +361,7 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     wait_log(&log, "transform permanent failure").await;
     assert_eq!(
         webhook(&http, &first, "badabi", "bad-abi").await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::NOT_FOUND
     );
     let after_bad_reload = inspect(&http, &first).await;
     assert_eq!(
@@ -380,7 +384,11 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
             )
     );
     replace(&path, &rejected);
-    wait_log(&log, "receiver.authentication: not supported").await;
+    wait_log(
+        &log,
+        "receiver.authentication.type: only none and api_key are supported",
+    )
+    .await;
     assert!(
         !fs::read_to_string(&log)
             .unwrap()
@@ -390,7 +398,7 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
         webhook(&http, &first, "other", "wrong-route")
             .await
             .status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::NOT_FOUND
     );
     let before = inspect(&http, &first).await;
     assert_eq!(before["active"], json!([["fixture", "sample", rev_b]]));
@@ -476,4 +484,320 @@ async fn compiled_receiver_survives_activation_rejection_and_process_restart() {
     server_a.abort();
     server_b.abort();
     proxy_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p03_live_http_policy_and_stasis_admission() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join("receiver.json");
+    let db = dir.join("receiver.db");
+    let a = publish(dir, "a", DIGEST_A);
+    fs::write(
+        dir.join("policy.json"),
+        json!({DIGEST_A:["core.echo"]}).to_string(),
+    )
+    .unwrap();
+    let cred_a = "fixture-key-only-in-child-A";
+    let cred_b = "fixture-key-only-in-child-B";
+    let scope_a = "DISPOSITOR_INGRESS_66697874757265_WEBHOOK_KEY"; // fixture
+    let scope_b = "DISPOSITOR_INGRESS_6F74686572_WEBHOOK_KEY"; // other
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_sink = release.clone();
+    let sink_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/a",
+            post(
+                move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                    let seen = seen.clone();
+                    let release = release_sink.clone();
+                    async move {
+                        assert!(!headers.contains_key("x-api-key"));
+                        let hold = body["record_id"] == "hold";
+                        seen.send(body).unwrap();
+                        if hold {
+                            release.notified().await;
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+        axum::serve(sink, app).await.unwrap();
+    });
+    let pkg = |tenant: &str, extra: &str| {
+        json!({
+            "docket_yaml":DOCKET.replace("127.0.0.1:8091/a", &format!("{sink_addr}/a"))
+                .replace("/fixture/", &format!("/{tenant}/"))
+                .replace("  endpoint:", &format!("  authentication: {{type: api_key, secret_env: WEBHOOK_KEY}}\n{extra}  endpoint:")),
+            "binding":{"version":1,"tenant":tenant,"entrypoint":"Normalize","bundle_digest":a["artifact_digest"]}
+        })
+    };
+    let limits = "  processing: {mode: async, timeout_seconds: 1, max_concurrent: 1}\n";
+    let pa = pkg("fixture", limits);
+    replace(&path, &pa);
+    let rejected = cli(dir)
+        .env_remove(scope_a)
+        .env("WEBHOOK_KEY", cred_a)
+        .arg("run-keryx")
+        .arg(&path)
+        .arg(&db)
+        .output()
+        .unwrap();
+    let message = stderr(rejected);
+    assert!(message.contains("receiver.authentication.secret_env:"));
+    assert!(!message.contains(cred_a) && !db.exists());
+    let log = dir.join("policy.log");
+    let mut cmd = cli(dir);
+    cmd.env(scope_a, cred_a)
+        .env(scope_b, cred_b)
+        .env("DISPOSITOR_RECEIVER_MAX_PENDING", "2");
+    let (host, url) = start_with(&mut cmd, dir, &log, &format!("http://{sink_addr}")).await;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap();
+    let send = |tenant: &str, id: &str, credential: Option<&str>| {
+        let mut request = http
+            .post(format!("{url}/webhooks/{tenant}/sample"))
+            .header("Idempotency-Key", id)
+            .header("X-Tenant", "client-selected-ignored")
+            .json(&json!({"id":id,"payload":{"name":id}}));
+        if let Some(credential) = credential {
+            request = request.header("X-Api-Key", credential);
+        }
+        request.send()
+    };
+    for credential in [None, Some(cred_b)] {
+        let res = send("fixture", "not-authorized", credential).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(res.headers()[header::WWW_AUTHENTICATE], "ApiKey");
+        let body = res.text().await.unwrap();
+        assert!(!body.contains(cred_a) && !body.contains(cred_b));
+    }
+    assert_eq!(
+        send("other", "unknown", Some(cred_b))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(inspect(&http, &url).await["jobs"], json!([]));
+
+    let mut slow = tokio::net::TcpStream::connect(url.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    slow.write_all(format!("POST /webhooks/fixture/sample HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 70\r\nIdempotency-Key: unfinished\r\nX-Api-Key: {cred_a}\r\n\r\n{{").as_bytes()).await.unwrap();
+    let probe_deadline = Instant::now() + Duration::from_millis(850);
+    loop {
+        let response = http
+            .post(format!("{url}/webhooks/fixture/sample"))
+            .header("Idempotency-Key", "probe")
+            .header("X-Api-Key", cred_a)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            assert!(response.text().await.unwrap().contains("intake capacity"));
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            Instant::now() < probe_deadline,
+            "slow request never held its slot"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+    let mut timed_out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), slow.read_to_end(&mut timed_out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&timed_out).starts_with("HTTP/1.1 408"));
+    let invalid = http
+        .post(format!("{url}/webhooks/fixture/sample"))
+        .header("Idempotency-Key", "invalid-body")
+        .header("X-Api-Key", cred_a)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(inspect(&http, &url).await["jobs"], json!([]));
+
+    assert_eq!(
+        send("fixture", "hold", Some(cred_a))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let hold = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hold["executed_by"], "portable-wasm");
+    let admitted = send("fixture", "durable", Some(cred_a)).await.unwrap();
+    assert_eq!(admitted.status(), StatusCode::ACCEPTED);
+    let id = admitted.json::<Value>().await.unwrap()["job_id"].clone();
+    // A separate process reads the ledger while forwarding is still blocked.
+    let durable = success(cli(dir).arg("inspect").arg(&db).output().unwrap());
+    assert!(
+        durable["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["id"] == id && j["state"] == "Enqueued")
+    );
+    let rejected = send("fixture", "over-capacity", Some(cred_a))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        rejected
+            .text()
+            .await
+            .unwrap()
+            .contains("ledger admission capacity")
+    );
+    let duplicate = send("fixture", "durable", Some(cred_a)).await.unwrap();
+    assert_eq!(duplicate.status(), StatusCode::ACCEPTED);
+    assert_eq!(duplicate.json::<Value>().await.unwrap()["job_id"], id);
+    assert_eq!(inspect(&http, &url).await["jobs"], durable["jobs"]);
+    release.notify_one();
+    let drained = Instant::now() + Duration::from_secs(5);
+    loop {
+        let jobs = inspect(&http, &url).await["jobs"].clone();
+        if jobs.as_array().unwrap().len() == 4
+            && jobs
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|j| j["state"] == "Succeeded")
+        {
+            break;
+        }
+        assert!(Instant::now() < drained, "ledger did not drain: {jobs}");
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let limited = "  rate_limiting: {enabled: true, requests_per_minute: 1, burst_size: 1}\n";
+    let activate = |package: &Value| {
+        replace(&path, package);
+        let caps = success(
+            cli(dir)
+                .arg("receiver-capabilities")
+                .arg(&path)
+                .output()
+                .unwrap(),
+        );
+        assert!(!caps.to_string().contains(cred_a) && !caps.to_string().contains(cred_b));
+        format!("activated {}", caps["plan_revision"].as_str().unwrap())
+    };
+    let pa = pkg("fixture", limited);
+    wait_log(&log, &activate(&pa)).await;
+    assert_eq!(
+        send("fixture", "burst-a", Some(cred_a))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let throttled = send("fixture", "throttled-a", Some(cred_a)).await.unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled.headers().contains_key(header::RETRY_AFTER));
+    let pb = pkg("other", limited);
+    wait_log(&log, &activate(&pb)).await;
+    assert_eq!(
+        send("other", "cross-tenant", Some(cred_a))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send("other", "burst-b", Some(cred_b))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        send("other", "throttled-b", Some(cred_b))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let before = inspect(&http, &url).await["active"].clone();
+    replace(&path, &pkg("no-local-credential", limited));
+    wait_log(&log, "missing or invalid tenant-local credential").await;
+    let rejected = pkg("other", "  processing: {mode: sync}\n");
+    replace(&path, &rejected);
+    wait_log(&log, "receiver.processing.mode:").await;
+    assert_eq!(inspect(&http, &url).await["active"], before);
+    assert_eq!(
+        send("other", "still-live", Some(cred_b))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let inspection = inspect(&http, &url).await;
+    assert_eq!(
+        inspection["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|job| job["kind"] == "record")
+            .count(),
+        4
+    );
+    drop(host);
+
+    let restart_log = dir.join("policy-restart.log");
+    let (_host, reopened) = start_with(
+        &mut cmd_for_restart(dir, scope_b, cred_b),
+        dir,
+        &restart_log,
+        &format!("http://{sink_addr}"),
+    )
+    .await;
+    wait_log(&restart_log, "resumed verified active revision").await;
+    let denied = http
+        .post(format!("{reopened}/webhooks/other/sample"))
+        .header("Idempotency-Key", "after-restart")
+        .header("X-Api-Key", cred_a)
+        .json(&json!({"id":"after-restart","payload":{"name":"restart"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    for file in [log, restart_log, db, dir.join("receiver.db-wal")] {
+        if let Ok(bytes) = fs::read(file) {
+            for credential in [cred_a, cred_b] {
+                assert!(
+                    !bytes
+                        .windows(credential.len())
+                        .any(|chunk| chunk == credential.as_bytes())
+                );
+            }
+        }
+    }
+    sink_task.abort();
+}
+
+fn cmd_for_restart(dir: &Path, scope: &str, value: &str) -> Command {
+    let mut cmd = cli(dir);
+    cmd.env(scope, value);
+    cmd
 }

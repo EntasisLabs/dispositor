@@ -1,5 +1,6 @@
 //! Thin, loopback-only milestone fixture host. Embedders use the same SDK.
 mod p01;
+mod p03;
 
 use axum::{
     Json, Router,
@@ -250,19 +251,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or("127.0.0.1:8080")
                 .parse()?;
             if !address.ip().is_loopback() {
-                return Err(
-                    "milestone host must bind loopback; no authentication configured".into(),
-                );
+                return Err("milestone host must bind loopback".into());
             }
             let concurrency = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(4);
             let keryx_mode = args[1] == "run-keryx";
             let read_candidate = if keryx_mode { p01::read } else { read_docket };
             let input = read_candidate(&file);
             let (sdk, mut previous) = if keryx_mode {
-                let options = Options {
+                let mut options = Options {
                     concurrency,
                     ..Default::default()
                 };
+                if let Some(cap) = std::env::var_os("DISPOSITOR_RECEIVER_MAX_PENDING") {
+                    options.max_pending = cap
+                        .to_str()
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n| (1..=10_000).contains(n))
+                        .ok_or("DISPOSITOR_RECEIVER_MAX_PENDING must be in 1..=10000")?;
+                }
                 let backend = Arc::new(grapheme_backend(true)?);
                 let sdk = p01::start(db, options, &input, backend).await?;
                 (sdk, input.ok())
@@ -299,7 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match read_candidate(&file) {
                         Ok(text) if previous.as_ref() != Some(&text) => {
                             if keryx_mode {
-                                match p01::candidate(&text) {
+                                match p01::ready_candidate(&text) {
                                     Ok(candidate) => match watch_sdk
                                         .activate_single_keryx_receiver(&candidate)
                                         .await
@@ -371,7 +377,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 })
             });
-            let app = router(sdk);
+            let app = if keryx_mode {
+                p03::router(sdk)
+            } else {
+                router(sdk)
+            };
             let listener = tokio::net::TcpListener::bind(address).await?;
             eprintln!(
                 "dispositord fixture listening on {}",

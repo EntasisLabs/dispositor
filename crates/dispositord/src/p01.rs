@@ -40,6 +40,12 @@ pub(super) fn candidate(text: &str) -> io::Result<ReceiverCandidate> {
     ReceiverCandidate::lower(&compiled, package.binding.as_ref()).map_err(io::Error::other)
 }
 
+pub(super) fn ready_candidate(text: &str) -> io::Result<ReceiverCandidate> {
+    let candidate = candidate(text)?;
+    super::p03::verify_credentials(candidate.plan())?;
+    Ok(candidate)
+}
+
 pub(super) async fn start(
     db: &str,
     options: Options,
@@ -49,7 +55,7 @@ pub(super) async fn start(
     let proposed = input
         .as_ref()
         .map_err(|_| io::Error::other("receiver_package: could not read candidate"))
-        .and_then(|text| candidate(text));
+        .and_then(|text| ready_candidate(text));
     // Invalid startup on a fresh ledger must not create a database. On an
     // existing ledger, activation verifies again under the SDK intake lock.
     if !Path::new(db).try_exists()? {
@@ -68,9 +74,10 @@ pub(super) async fn start(
         Err(error) => Err(error),
     };
     if let Err(rejected) = outcome {
-        if sdk.resume_single_keryx_receiver().await.is_err() {
+        let Ok(retained) = sdk.resume_single_keryx_receiver().await else {
             return Err(rejected.into());
-        }
+        };
+        super::p03::verify_credentials(&retained)?;
         eprintln!("startup candidate rejected: {rejected}; resumed verified active revision");
     }
     Ok(sdk)

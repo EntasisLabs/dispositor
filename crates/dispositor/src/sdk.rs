@@ -2,7 +2,7 @@ use crate::{
     IntegrationPlan, ReceiverCandidate, ReceiverCapabilities, WasmCapability,
     contracts::{
         ResolvedTransform, Transform, TransformFailure, TransformFailureKind, TransformInvocation,
-        docket::{Docket, compile},
+        docket::decode_retained,
     },
     execution::{Engine, Work},
 };
@@ -80,6 +80,35 @@ pub struct Sdk {
     intake: Arc<Mutex<()>>,
     lanes: Arc<Semaphore>,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReceiverAdmissionError {
+    Inactive,
+    Invalid,
+    Deadline,
+    Capacity,
+    Uncertain,
+}
+
+enum AdmissionFailure {
+    Capacity,
+    Deadline,
+    Ledger(StasisError),
+}
+impl From<StasisError> for AdmissionFailure {
+    fn from(value: StasisError) -> Self {
+        Self::Ledger(value)
+    }
+}
+impl From<AdmissionFailure> for StasisError {
+    fn from(value: AdmissionFailure) -> Self {
+        match value {
+            AdmissionFailure::Capacity => error("admission capacity exceeded"),
+            AdmissionFailure::Deadline => error("admission deadline elapsed"),
+            AdmissionFailure::Ledger(error) => error,
+        }
+    }
+}
+
 pub(crate) fn error(s: impl Into<String>) -> StasisError {
     StasisError::PortFailure(s.into())
 }
@@ -299,15 +328,15 @@ impl Sdk {
     /// Recover the last successfully activated docket after rejecting a startup
     /// declaration. Never resurrect a removed docket or infer a latest bundle.
     pub async fn resume_single(&self) -> Result<()> {
-        self.resume_single_inner(false).await
+        self.resume_single_inner(false).await.map(|_| ())
     }
 
     /// Resume a dedicated P01 host after rejecting its startup candidate.
-    pub async fn resume_single_keryx_receiver(&self) -> Result<()> {
+    pub async fn resume_single_keryx_receiver(&self) -> Result<IntegrationPlan> {
         self.resume_single_inner(true).await
     }
 
-    async fn resume_single_inner(&self, keryx: bool) -> Result<()> {
+    async fn resume_single_inner(&self, keryx: bool) -> Result<IntegrationPlan> {
         let _guard = self.intake.lock().await;
         let revisions = self.active_revisions()?;
         let [revision] = revisions.as_slice() else {
@@ -322,9 +351,15 @@ impl Sdk {
         } else {
             self.validate_activation(&plan).await?;
         }
-        self.reconcile().await
+        self.reconcile().await?;
+        Ok(plan)
     }
     async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
+        if plan.http_receiver().is_some() {
+            return Err(error(
+                "receiver policy requires the compiled receiver activation path",
+            ));
+        }
         self.verify_transform(plan.docket().transform.resolved())
             .await?;
         // Validate scheduler feasibility before committing desired state. A cron
@@ -466,8 +501,10 @@ impl Sdk {
                 page: 0,
             },
             &["poll", tenant, integration, run_key],
+            None,
         )
         .await
+        .map_err(Into::into)
     }
     /// The HTTP host returns 202 only after this durable call succeeds.
     pub async fn submit(
@@ -479,6 +516,53 @@ impl Sdk {
         payload: Value,
     ) -> Result<String> {
         let _guard = self.intake.lock().await;
+        self.validate_webhook(event_key, record_id, &payload)?;
+        let plan = self.active(tenant, integration)?;
+        if plan.http_receiver().is_some() {
+            return Err(error("receiver policy requires authorized intake"));
+        }
+        self.submit_record(&plan, event_key, record_id, payload, None)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// For a trusted transport adapter that has already enforced the policy on
+    /// `authorized`. Recheck that exact scope and revision under the intake lock.
+    /// The deadline only bounds the pre-admission phase, never the Stasis write.
+    pub async fn submit_authorized_receiver(
+        &self,
+        authorized: &IntegrationPlan,
+        event_key: &str,
+        record_id: &str,
+        payload: Value,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<String, ReceiverAdmissionError> {
+        use ReceiverAdmissionError as Rejected;
+        let _guard = tokio::time::timeout_at(deadline, self.intake.lock())
+            .await
+            .map_err(|_| Rejected::Deadline)?;
+        let d = authorized.docket();
+        let active = self
+            .active(&d.tenant, &d.integration)
+            .map_err(|_| Rejected::Inactive)?;
+        if active.revision() != authorized.revision() {
+            return Err(Rejected::Inactive);
+        }
+        self.validate_webhook(event_key, record_id, &payload)
+            .map_err(|_| Rejected::Invalid)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Rejected::Deadline);
+        }
+        self.submit_record(&active, event_key, record_id, payload, Some(deadline))
+            .await
+            .map_err(|e| match e {
+                AdmissionFailure::Capacity => Rejected::Capacity,
+                AdmissionFailure::Deadline => Rejected::Deadline,
+                AdmissionFailure::Ledger(_) => Rejected::Uncertain,
+            })
+    }
+
+    fn validate_webhook(&self, event_key: &str, record_id: &str, payload: &Value) -> Result<()> {
         if event_key.is_empty()
             || event_key.len() > 256
             || record_id.is_empty()
@@ -486,20 +570,32 @@ impl Sdk {
         {
             return Err(error("invalid event/record identifier"));
         }
-        if serde_json::to_vec(&payload)
+        if serde_json::to_vec(payload)
             .map_err(|_| error("invalid payload"))?
             .len()
             > self.engine.options.max_body_bytes
         {
             return Err(error("payload exceeds limit"));
         }
-        let plan = self.active(tenant, integration)?;
+        Ok(())
+    }
+
+    async fn submit_record(
+        &self,
+        plan: &IntegrationPlan,
+        event_key: &str,
+        record_id: &str,
+        payload: Value,
+        deadline: Option<tokio::time::Instant>,
+    ) -> std::result::Result<String, AdmissionFailure> {
+        let d = plan.docket();
+        let (tenant, integration) = (d.tenant.as_str(), d.integration.as_str());
         if !plan.docket().webhook {
-            return Err(error("webhook not configured"));
+            return Err(error("webhook not configured").into());
         }
         let run = key(&["webhook", tenant, integration, event_key]);
         self.admit(
-            &plan,
+            plan,
             Work::Record {
                 revision: plan.revision().0.clone(),
                 run,
@@ -507,22 +603,44 @@ impl Sdk {
                 payload,
             },
             &["webhook", tenant, integration, event_key],
+            deadline,
         )
         .await
     }
-    async fn admit(&self, plan: &IntegrationPlan, work: Work, identity: &[&str]) -> Result<String> {
+    async fn admit(
+        &self,
+        plan: &IntegrationPlan,
+        work: Work,
+        identity: &[&str],
+        deadline: Option<tokio::time::Instant>,
+    ) -> std::result::Result<String, AdmissionFailure> {
         let id = key(identity);
-        if let Some(existing) = self
-            .engine
-            .rt
-            .job_store
-            .find_by_idempotency_key(&id)
-            .await?
-        {
-            return Ok(existing.id);
+        let preflight = async {
+            if let Some(existing) = self
+                .engine
+                .rt
+                .job_store
+                .find_by_idempotency_key(&id)
+                .await?
+            {
+                return Ok::<_, StasisError>((Some(existing.id), false));
+            }
+            Ok((
+                None,
+                self.engine.pending().await? >= self.engine.options.max_pending,
+            ))
+        };
+        let (existing, full) = match deadline {
+            Some(at) => tokio::time::timeout_at(at, preflight)
+                .await
+                .map_err(|_| AdmissionFailure::Deadline)??,
+            None => preflight.await?,
+        };
+        if let Some(existing) = existing {
+            return Ok(existing);
         }
-        if self.engine.pending().await? >= self.engine.options.max_pending {
-            return Err(error("admission capacity exceeded"));
+        if full {
+            return Err(AdmissionFailure::Capacity);
         }
         let job = NewJob {
             id: id.clone(),
@@ -541,11 +659,16 @@ impl Sdk {
             backoff_policy: Default::default(),
         }
         .into_job();
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            return Err(AdmissionFailure::Deadline);
+        }
+        // No timeout wraps this write: an expired client deadline does not undo a commit.
         self.engine
             .rt
             .job_store
             .insert_if_new_idempotency_key(job)
             .await
+            .map_err(Into::into)
     }
     pub async fn process_once(&self, worker: &str) -> Result<Option<String>> {
         let _lane = self
@@ -643,9 +766,8 @@ impl Engine {
             [revision],
             |r| r.get(0),
         )?;
-        let d: Docket = serde_json::from_str(&json.ok_or_else(|| error("missing plan revision"))?)
-            .map_err(|_| error("corrupt plan revision"))?;
-        let plan = compile(d).map_err(error)?;
+        let plan =
+            decode_retained(&json.ok_or_else(|| error("missing plan revision"))?).map_err(error)?;
         if plan.revision().0 != revision {
             return Err(error("plan revision digest mismatch"));
         }
@@ -657,5 +779,62 @@ impl Engine {
             n += self.rt.job_store.list_by_state(state).await?.len();
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod receiver_admission_tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn receiver_deadline_and_revision_are_checked_before_any_ledger_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sdk = Sdk::open(
+            tmp.path().join("ledger.db").to_str().unwrap(),
+            Options::default(),
+        )
+        .unwrap();
+        for artifact in ["a", "b"] {
+            sdk.register_transform(
+                ResolvedTransform {
+                    entrypoint: "echo".into(),
+                    artifact_digest: artifact.into(),
+                },
+                Arc::new(NativeEcho),
+            )
+            .unwrap();
+        }
+        let yaml = |artifact| {
+            json!({"version":1,"tenant":"fixture","integration":"sample","transform":{"entrypoint":"echo","artifact_digest":artifact},"webhook":true,"destinations":[{"id":"local","url":"http://127.0.0.1/fixture"}]}).to_string()
+        };
+        let a = sdk.activate_yaml(&yaml("a")).await.unwrap();
+        let lock = sdk.intake.lock().await;
+        assert_eq!(
+            sdk.submit_authorized_receiver(
+                &a,
+                "timed",
+                "r",
+                json!({}),
+                Instant::now() + Duration::from_millis(10)
+            )
+            .await,
+            Err(ReceiverAdmissionError::Deadline)
+        );
+        drop(lock);
+        let b = sdk.activate_yaml(&yaml("b")).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            sdk.submit_authorized_receiver(&a, "stale", "r", json!({}), deadline)
+                .await,
+            Err(ReceiverAdmissionError::Inactive)
+        );
+        assert!(sdk.inspect().await.unwrap().jobs.is_empty());
+        let id = sdk
+            .submit_authorized_receiver(&b, "live", "r", json!({}), deadline)
+            .await
+            .unwrap();
+        assert_eq!(sdk.inspect().await.unwrap().jobs[0].id, id);
     }
 }
