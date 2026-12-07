@@ -366,7 +366,7 @@ async fn p08_live_and_historical_windows_are_bound_and_resumable() {
         sdk.engine
             .rt
             .enqueue(NewJob {
-                id: id.into(),
+                id: crate::sdk::key(&[id]),
                 queue: "default".into(),
                 job_type: "dispositor.work".into(),
                 payload_ref: encode_typed_payload(&Work::root(&new)).unwrap(),
@@ -385,10 +385,14 @@ async fn p08_live_and_historical_windows_are_bound_and_resumable() {
             .unwrap();
         assert_eq!(
             sdk.process_once("bad-occurrence").await.unwrap().as_deref(),
-            Some(id)
+            Some(crate::sdk::key(&[id]).as_str())
         );
         let inspection = sdk.inspect().await.unwrap();
-        let failed = inspection.jobs.iter().find(|j| j.id == id).unwrap();
+        let failed = inspection
+            .jobs
+            .iter()
+            .find(|j| j.id == crate::sdk::key(&[id]))
+            .unwrap();
         assert_eq!(
             failed.error.as_deref(),
             Some("unrecognized date-window occurrence identity")

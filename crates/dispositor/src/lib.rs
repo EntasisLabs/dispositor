@@ -6,13 +6,13 @@ mod forwarding;
 mod matrix;
 mod native;
 pub use native::{NativeAttempt, NativeEgress};
+pub mod ops;
+pub use ops::{Inspection, JobInspection};
 mod pagination;
 mod receiver;
 mod sdk;
 pub use receiver::{ReceiverCandidate, ReceiverCapabilities, WasmCapability};
-pub use sdk::{
-    DurableTransform, Inspection, JobInspection, NativeEcho, Options, ReceiverAdmissionError, Sdk,
-};
+pub use sdk::{DurableTransform, NativeEcho, Options, ReceiverAdmissionError, Sdk};
 
 #[cfg(test)]
 mod tests;

@@ -6,7 +6,6 @@ use crate::{
     },
     execution::{Engine, Work},
 };
-use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stasis::{
@@ -77,7 +76,7 @@ pub(crate) fn transform_error(kind: TransformFailureKind) -> &'static str {
 #[derive(Clone)]
 pub struct Sdk {
     pub(crate) engine: Arc<Engine>,
-    intake: Arc<Mutex<()>>,
+    pub(crate) intake: Arc<Mutex<()>>,
     lanes: Arc<Semaphore>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -89,7 +88,7 @@ pub enum ReceiverAdmissionError {
     Uncertain,
 }
 
-enum AdmissionFailure {
+pub(crate) enum AdmissionFailure {
     Capacity,
     Deadline,
     Ledger(StasisError),
@@ -746,7 +745,12 @@ impl Sdk {
             })
     }
 
-    fn validate_webhook(&self, event_key: &str, record_id: &str, payload: &Value) -> Result<()> {
+    pub(crate) fn validate_webhook(
+        &self,
+        event_key: &str,
+        record_id: &str,
+        payload: &Value,
+    ) -> Result<()> {
         if event_key.is_empty()
             || event_key.len() > 256
             || record_id.is_empty()
@@ -798,6 +802,17 @@ impl Sdk {
         identity: &[&str],
         deadline: Option<tokio::time::Instant>,
     ) -> std::result::Result<String, AdmissionFailure> {
+        self.admit_with_cause(work, identity, deadline, &plan.revision().0)
+            .await
+    }
+
+    pub(crate) async fn admit_with_cause(
+        &self,
+        work: Work,
+        identity: &[&str],
+        deadline: Option<tokio::time::Instant>,
+        causation: &str,
+    ) -> std::result::Result<String, AdmissionFailure> {
         let id = key(identity);
         let preflight = async {
             if let Some(existing) = self
@@ -835,7 +850,7 @@ impl Sdk {
             max_attempts: 3,
             idempotency_key: id.clone(),
             correlation_id: id.clone(),
-            causation_id: plan.revision().0.clone(),
+            causation_id: causation.into(),
             trace_id: id.clone(),
             input_provenance: None,
             placement: Default::default(),
@@ -863,77 +878,6 @@ impl Sdk {
         self.engine.rt.recover_stale_now().await?;
         self.engine.rt.process_once_now("default", worker).await
     }
-    pub async fn inspect(&self) -> Result<Inspection> {
-        let active: Vec<(String, String, String)> = self.engine.rt.job_store.session().query_map(
-            "SELECT tenant,integration,revision FROM dispositor_active ORDER BY tenant,integration",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let mut jobs = Vec::new();
-        for state in [
-            JobState::Enqueued,
-            JobState::Leased,
-            JobState::Running,
-            JobState::Succeeded,
-            JobState::Failed,
-            JobState::DeadLetter,
-            JobState::Canceled,
-        ] {
-            for job in self.engine.rt.job_store.list_by_state(state).await? {
-                let work: Option<Work> = serde_json::from_str::<
-                    stasis::domain::runtime::typed_contract::TypedJobEnvelope<Work>,
-                >(&job.payload_ref)
-                .ok()
-                .map(|e| e.payload);
-                let attempts = self.engine.rt.list_job_attempts(&job.id).await?;
-                jobs.push(JobInspection {
-                    id: job.id,
-                    correlation: job.correlation_id,
-                    causation: job.causation_id,
-                    state: format!("{:?}", job.state),
-                    failures: job.attempts,
-                    completed_attempts: attempts.len(),
-                    execution_epoch: job.execution_epoch,
-                    outcomes: attempts
-                        .iter()
-                        .map(|a| format!("{:?}", a.outcome))
-                        .collect(),
-                    revision: work.as_ref().map(|w| w.revision().to_owned()),
-                    kind: work.as_ref().map(|w| w.kind().to_owned()),
-                    destination: work.and_then(|w| {
-                        if let Work::Delivery { destination, .. } = w {
-                            Some(destination)
-                        } else {
-                            None
-                        }
-                    }),
-                    error: job.last_error,
-                });
-            }
-        }
-        jobs.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(Inspection { active, jobs })
-    }
-}
-#[derive(Debug, Serialize)]
-pub struct Inspection {
-    pub active: Vec<(String, String, String)>,
-    pub jobs: Vec<JobInspection>,
-}
-#[derive(Debug, Serialize)]
-pub struct JobInspection {
-    pub id: String,
-    pub correlation: String,
-    pub causation: String,
-    pub revision: Option<String>,
-    pub kind: Option<String>,
-    pub destination: Option<String>,
-    pub state: String,
-    pub failures: u32,
-    pub completed_attempts: usize,
-    pub execution_epoch: u64,
-    pub outcomes: Vec<String>,
-    pub error: Option<String>,
 }
 /// Explicit native test fixture. Production hosts register their own exact refs.
 pub struct NativeEcho;

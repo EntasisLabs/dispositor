@@ -1,4 +1,5 @@
 //! Thin, loopback-only milestone fixture host. Embedders use the same SDK.
+mod ops;
 mod p01;
 mod p03;
 mod p10;
@@ -202,7 +203,7 @@ async fn wait_shutdown() {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-keryx|run-keryx-poller|run-keryx-matrix PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-keryx, run-keryx-poller, run-keryx-matrix and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
+    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; ops ...; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-keryx|run-keryx-poller|run-keryx-matrix PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-keryx, run-keryx-poller, run-keryx-matrix and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
     match args.get(1).map(String::as_str) {
         Some("docket") => return docket_cli(&args[2..]),
         Some("validate" | "plan") => {
@@ -217,14 +218,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("valid {}", plan.revision().0);
             }
         }
-        Some("inspect") => println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &Sdk::open(args.get(2).ok_or(usage)?, Options::default())?
-                    .inspect()
-                    .await?
-            )?
-        ),
+        Some("inspect") => return ops::legacy_inspect(&args[2..]).await,
+        Some("ops") => return ops::cli(&args[2..]).await,
         Some("bundle-publish") if args.len() == 8 => {
             let store = BundleStore::open(&args[2]).map_err(bridge_error)?;
             let source = String::from_utf8(read_bounded(&args[3], 16 * 1024 * 1024)?)
