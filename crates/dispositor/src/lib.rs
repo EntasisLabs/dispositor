@@ -3,6 +3,8 @@ pub use dispositor_core as contracts;
 pub use dispositor_core::docket::{IntegrationPlan, compile_yaml};
 mod execution;
 mod forwarding;
+mod lifecycle;
+pub use lifecycle::Retirement;
 mod matrix;
 mod native;
 pub use native::{NativeAttempt, NativeEgress};

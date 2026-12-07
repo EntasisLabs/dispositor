@@ -574,3 +574,170 @@ fn unsafe_native_configuration_does_not_create_ledger() {
     );
     assert!(!f.dir.path().join("db").exists());
 }
+
+#[tokio::test]
+async fn p11_desired_native_and_http_cutover_rejection_and_restart() {
+    let fixture = Fixture::new();
+    let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked = held.local_addr().unwrap();
+    let rx = free();
+    let native = |name: &str, address: SocketAddr| {
+        let ingress = receiver(
+            "tcp",
+            "mllp",
+            address,
+            ", peer_ip: 127.0.0.1, peer_id: fixture-peer",
+        );
+        let docket = format!(
+            "{}receiver: {ingress}\nforwarding:\n  destinations:\n    - {{name: sink, type: http, url: 'http://127.0.0.1:1/'}}\n",
+            DOCKET.replace("name: sample", &format!("name: {name}"))
+        );
+        json!({"kind":"receiver","package":{"docket_yaml":docket,"binding":fixture.binding}})
+    };
+    let http = |name: &str, path: &str| {
+        let ingress = format!("{{type: http, endpoint: '/webhooks/fixture/{name}'}}");
+        let docket = format!(
+            "{}receiver: {ingress}\nforwarding:\n  destinations:\n    - {{name: sink, type: http, url: 'http://127.0.0.1:1/{path}'}}\n",
+            DOCKET.replace("name: sample", &format!("name: {name}"))
+        );
+        json!({"kind":"receiver","package":{"docket_yaml":docket,"binding":fixture.binding}})
+    };
+    let first = vec![
+        native("sample", rx),
+        http("one", "old"),
+        http("two", "removed"),
+    ];
+    let second = vec![
+        native("moved", rx),
+        http("one", "new"),
+        http("three", "added"),
+    ];
+    let manifest = fixture.dir.path().join("desired.json");
+    let write = |entries: &[Value]| {
+        let next = manifest.with_extension("next");
+        fs::write(
+            &next,
+            json!({"version":1,"retirement":"drain","dockets":entries}).to_string(),
+        )
+        .unwrap();
+        fs::rename(next, &manifest).unwrap();
+    };
+    let cmd = || {
+        let mut c = fixture.cli();
+        c.arg("run-desired")
+            .arg(&manifest)
+            .arg(fixture.dir.path().join("db"))
+            .args(["127.0.0.1:0", "1"]);
+        c
+    };
+    let receive_http = async |base: &str, route: &str, key: &str| {
+        reqwest::Client::new()
+            .post(format!("{base}/webhooks/fixture/{route}"))
+            .header("Idempotency-Key", key)
+            .json(&json!({"id":key,"payload":{"synthetic":true}}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let mllp = async |control: &str| {
+        let mut socket = TcpStream::connect(rx).await.ok()?;
+        socket
+            .write_all(&frame(&MESSAGE.replace("original", control)))
+            .await
+            .ok()?;
+        let ack = read_frame(&mut socket).await?;
+        ack.contains(&format!("MSA|AA|{control}")).then_some(())
+    };
+    write(&first);
+    let (mut host, base) = fixture.start(cmd()).await;
+    eventual(async || mllp("before").await).await;
+    assert_eq!(receive_http(&base, "one", "before").await, 202);
+    let sdk = fixture.sdk();
+    let original = sdk.inspect().await.unwrap().active;
+    let rejection = async |text: &str| {
+        eventual(async || {
+            fs::read_to_string(fixture.dir.path().join("host.log"))
+                .ok()?
+                .contains(text)
+                .then_some(())
+        })
+        .await
+    };
+    for (entries, message) in [
+        (
+            vec![first[0].clone(), http("one", "new"), native("conflict", rx)],
+            "colliding TCP listeners",
+        ),
+        (
+            vec![
+                first[0].clone(),
+                http("one", "new"),
+                native("conflict", blocked),
+            ],
+            "could not bind",
+        ),
+    ] {
+        write(&entries);
+        rejection(message).await;
+        assert_eq!(sdk.inspect().await.unwrap().active, original);
+        assert_eq!(
+            receive_http(&base, "two", message.split(' ').next().unwrap()).await,
+            202
+        );
+        assert_eq!(mllp(message.split(' ').next().unwrap()).await, Some(()));
+    }
+    write(&second);
+    let revised = eventual(async || {
+        let active = sdk.inspect().await.unwrap().active;
+        active
+            .iter()
+            .any(|(_, scope, _)| scope == "three")
+            .then_some(active)
+    })
+    .await;
+    assert_eq!(
+        revised
+            .iter()
+            .map(|(_, scope, _)| scope.as_str())
+            .collect::<Vec<_>>(),
+        ["moved", "one", "three"]
+    );
+    assert_ne!(
+        original.iter().find(|t| t.1 == "one").unwrap().2,
+        revised[1].2
+    );
+    assert_eq!(receive_http(&base, "two", "after").await, 404);
+    assert_eq!(receive_http(&base, "three", "after").await, 202);
+    eventual(async || mllp("after").await).await;
+    // Every positive native ACK above corresponds to a retained record.
+    let inspect = sdk.inspect().await.unwrap();
+    for (scope, revision) in [
+        (
+            "sample",
+            &original.iter().find(|t| t.1 == "sample").unwrap().2,
+        ),
+        ("moved", &revised[0].2),
+    ] {
+        let count = inspect
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.kind.as_deref() == Some("record") && j.revision.as_ref() == Some(revision)
+            })
+            .count();
+        assert_eq!(count, if scope == "sample" { 3 } else { 1 });
+    }
+    fs::remove_file(&manifest).unwrap();
+    host.graceful().await;
+    let (_host, restarted) = fixture.start(cmd()).await;
+    assert_eq!(sdk.inspect().await.unwrap().active, revised);
+    assert_eq!(receive_http(&restarted, "three", "restart").await, 202);
+    eventual(async || mllp("restart").await).await;
+    write(&first);
+    eventual(async || (sdk.inspect().await.unwrap().active == original).then_some(())).await;
+    assert_eq!(receive_http(&restarted, "two", "rollback").await, 202);
+    assert_eq!(receive_http(&restarted, "three", "rollback").await, 404);
+    eventual(async || mllp("rollback").await).await;
+}

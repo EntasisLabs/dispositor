@@ -77,7 +77,7 @@ pub(crate) fn transform_error(kind: TransformFailureKind) -> &'static str {
 #[derive(Clone)]
 pub struct Sdk {
     pub(crate) engine: Arc<Engine>,
-    intake: Arc<Mutex<()>>,
+    pub(crate) intake: Arc<Mutex<()>>,
     lanes: Arc<Semaphore>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -195,6 +195,12 @@ impl Sdk {
         let session = rt.job_store.session();
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_plan(revision TEXT PRIMARY KEY, docket TEXT NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_active(tenant TEXT NOT NULL,integration TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(tenant,integration))",[])?;
+        session.execute(
+            "CREATE TABLE IF NOT EXISTS dispositor_desired(id INTEGER PRIMARY KEY CHECK(id=1))",
+            [],
+        )?;
+        session.execute("CREATE TABLE IF NOT EXISTS dispositor_retirement(revision TEXT PRIMARY KEY,pending INTEGER NOT NULL)",[])?;
+        session.execute("CREATE TABLE IF NOT EXISTS dispositor_schedule_cutover(revision TEXT PRIMARY KEY, activated_ms INTEGER NOT NULL)",[])?;
         let http = || {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -236,7 +242,7 @@ impl Sdk {
             .map_err(|_| error("native egress already installed"))
     }
 
-    fn verify_native_egress(&self, plan: &IntegrationPlan) -> Result<()> {
+    pub(crate) fn verify_native_egress(&self, plan: &IntegrationPlan) -> Result<()> {
         for (destination, delivery) in plan.native_destinations() {
             if !self
                 .engine
@@ -333,6 +339,7 @@ impl Sdk {
     /// Resume a dedicated poller host after rejecting its startup candidate.
     pub async fn resume_single_keryx_poller(&self) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
         let [revision] = revisions.as_slice() else {
             return Err(error("exactly one retained active docket is required"));
@@ -361,6 +368,7 @@ impl Sdk {
 
     pub async fn resume_keryx_matrix(&self) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
         if revisions.is_empty() {
             return Err(error("no retained active matrix"));
@@ -375,7 +383,7 @@ impl Sdk {
         self.reconcile().await
     }
 
-    async fn validate_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
+    pub(crate) async fn validate_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
         crate::contracts::keryx::validate_poller_plan(plan).map_err(|e| error(e.to_string()))?;
         self.validate_schedule(plan)?;
         Self::verify_source_credentials(plan)?;
@@ -402,7 +410,7 @@ impl Sdk {
         Ok(candidate.describe(modules))
     }
 
-    async fn verify_receiver_transform(
+    pub(crate) async fn verify_receiver_transform(
         &self,
         reference: ResolvedTransform,
     ) -> Result<Vec<WasmCapability>> {
@@ -438,13 +446,58 @@ impl Sdk {
     }
 
     fn retain_set(&self, plans: &[IntegrationPlan], exclusive: bool) -> Result<()> {
+        self.ensure_legacy_registry()?;
+        self.write_registry(plans, exclusive, None)
+    }
+
+    fn ensure_legacy_registry(&self) -> Result<()> {
+        if self.managed()? {
+            return Err(error(
+                "managed ledger requires whole desired-set activation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retain_desired(
+        &self,
+        plans: &[IntegrationPlan],
+        retirement: crate::Retirement,
+    ) -> Result<()> {
+        self.write_registry(plans, true, Some(retirement))
+    }
+
+    fn write_registry(
+        &self,
+        plans: &[IntegrationPlan],
+        exclusive: bool,
+        retirement: Option<crate::Retirement>,
+    ) -> Result<()> {
         self.engine.rt.job_store.session().with_tx(|tx| {
+            if let Some(mode) = retirement {
+                tx.execute("INSERT OR IGNORE INTO dispositor_desired(id) VALUES (1)", []).map_err(|_|error("retain desired-set marker failed"))?;
+                let activated_ms = self.engine.rt.clock().now().timestamp_millis();
+                for plan in plans.iter().filter(|p| p.docket().poll.is_some()) {
+                    tx.execute("INSERT INTO dispositor_schedule_cutover(revision,activated_ms)
+                                SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM dispositor_active WHERE revision=?1)
+                                ON CONFLICT(revision) DO UPDATE SET activated_ms=excluded.activated_ms",
+                               (&plan.revision().0, activated_ms)).map_err(|_|error("retain schedule cutover failed"))?;
+                }
+                if mode == crate::Retirement::Cancel {
+                    // Mark old active revisions, then remove marks for all incoming
+                    // revisions below. Unchanged routes never have a retired window.
+                    tx.execute("INSERT INTO dispositor_retirement(revision,pending) SELECT revision,1 FROM dispositor_active WHERE true ON CONFLICT(revision) DO UPDATE SET pending=1", []).map_err(|_|error("retain cancellation intent failed"))?;
+                }
+            }
             if exclusive {
                 tx.execute("DELETE FROM dispositor_active", []).map_err(|_|error("replace active docket failed"))?;
             }
             for plan in plans {
                 let d = plan.docket();
                 let revision = &plan.revision().0;
+                if retirement.is_some() {
+                    tx.execute("DELETE FROM dispositor_retirement WHERE revision=?1", [revision]).map_err(|_|error("reactivate retained revision failed"))?;
+                }
                 let json = plan.canonical_json();
                 tx.execute("INSERT OR IGNORE INTO dispositor_plan(revision,docket) VALUES (?1,?2)",[revision,&json]).map_err(|_|error("retain plan revision failed"))?;
                 tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
@@ -465,6 +518,7 @@ impl Sdk {
 
     async fn resume_single_inner(&self, keryx: bool) -> Result<IntegrationPlan> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
         let [revision] = revisions.as_slice() else {
             return Err(error("exactly one retained active docket is required"));
@@ -482,7 +536,7 @@ impl Sdk {
         self.reconcile().await?;
         Ok(plan)
     }
-    async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
+    pub(crate) async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
         if plan.http_receiver().is_some()
             || plan.has_http_forwarding()
             || plan.http_source().is_some()
@@ -556,6 +610,7 @@ impl Sdk {
     /// Stops intake and future schedules, without canceling any queued revision.
     pub async fn remove(&self, tenant: &str, integration: &str) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         self.engine.rt.job_store.session().execute(
             "DELETE FROM dispositor_active WHERE tenant=?1 AND integration=?2",
             [tenant, integration],
@@ -566,6 +621,7 @@ impl Sdk {
     /// the declaration was removed while the process was down. Work drains.
     pub async fn clear_active(&self) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         self.engine
             .rt
             .job_store
@@ -573,7 +629,7 @@ impl Sdk {
             .execute("DELETE FROM dispositor_active", [])?;
         self.reconcile().await
     }
-    fn active_revisions(&self) -> Result<Vec<String>> {
+    pub(crate) fn active_revisions(&self) -> Result<Vec<String>> {
         self.engine.rt.job_store.session().query_map(
             "SELECT revision FROM dispositor_active",
             [],
@@ -582,13 +638,24 @@ impl Sdk {
     }
     // Desired configuration is durable separately from execution. Reconcile before
     // every scheduler tick and after reload, repairing a crash between these writes.
-    async fn reconcile(&self) -> Result<()> {
-        let revisions = self.active_revisions()?;
+    pub(crate) async fn reconcile(&self) -> Result<()> {
+        let rows: Vec<(String, Option<i64>)> = self.engine.rt.job_store.session().query_map(
+            "SELECT a.revision,c.activated_ms FROM dispositor_active a
+             LEFT JOIN dispositor_schedule_cutover c ON a.revision=c.revision",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let mut desired = HashMap::new();
-        for revision in revisions {
+        for (revision, activated_ms) in rows {
             let plan = self.engine.plan(&revision)?;
-            if let Some(p) = &plan.docket().poll {
-                desired.insert(schedule_id(&revision), (plan.clone(), p.clone()));
+            if plan.docket().poll.is_some() {
+                let cutoff = activated_ms
+                    .map(|ms| {
+                        chrono::DateTime::from_timestamp_millis(ms)
+                            .ok_or_else(|| error("invalid retained schedule cutover"))
+                    })
+                    .transpose()?;
+                desired.insert(schedule_id(&revision), (plan, cutoff));
             }
         }
         let existing = self.engine.rt.recurring_store.list().await?;
@@ -597,18 +664,27 @@ impl Sdk {
             .filter(|s| s.id.starts_with("dispositor:"))
             .cloned()
         {
-            let enabled = desired.contains_key(&schedule.id);
-            if schedule.enabled != enabled {
+            let entry = desired.remove(&schedule.id);
+            let enabled = entry.is_some();
+            let previous = schedule.next_run_at;
+            if let Some((_, Some(cutoff))) = entry
+                && previous <= cutoff
+            {
+                // Rollback reuses the identity, not the missed slots from an
+                // inactive period. Reapplying an unchanged set never moves it.
+                schedule.next_run_at = schedule.compute_next_run_at(cutoff)?;
+            }
+            if schedule.enabled != enabled || previous != schedule.next_run_at {
                 schedule.enabled = enabled;
                 self.engine.rt.recurring_store.save(schedule).await?;
             }
         }
-        for (id, (plan, _poll)) in desired {
-            if existing.iter().any(|s| s.id == id) {
-                continue;
-            }
-            let schedule = schedule_definition(&plan, self.engine.rt.clock().now())?
-                .ok_or_else(|| error("poll schedule missing"))?;
+        for (_, (plan, cutoff)) in desired {
+            let schedule = schedule_definition(
+                &plan,
+                cutoff.unwrap_or_else(|| self.engine.rt.clock().now()),
+            )?
+            .ok_or_else(|| error("poll schedule missing"))?;
             self.engine.rt.register_recurring(schedule).await?;
         }
         Ok(())
@@ -616,6 +692,7 @@ impl Sdk {
     /// Stasis owns cron materialization, recovery, leases and backoff.
     pub async fn tick(&self) -> Result<usize> {
         let _guard = self.intake.lock().await;
+        self.engine.reconcile_cancellations().await?;
         self.reconcile().await?;
         if self.engine.pending().await? >= self.engine.options.max_pending {
             return Ok(0);

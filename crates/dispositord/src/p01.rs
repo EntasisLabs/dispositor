@@ -116,7 +116,7 @@ pub(super) enum PollerCandidate {
     Matrix(keryx::MatrixCandidate),
 }
 impl PollerCandidate {
-    fn plans(&self) -> &[dispositor::IntegrationPlan] {
+    pub(super) fn plans(&self) -> &[dispositor::IntegrationPlan] {
         match self {
             Self::Single(plan) => std::slice::from_ref(plan.as_ref()),
             Self::Matrix(matrix) => matrix.plans(),
