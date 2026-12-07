@@ -63,7 +63,17 @@ destinations: [{id: sink, url: 'http://127.0.0.1:1/DO-NOT-ECHO'}]
         )
         .await
         .unwrap();
-    drop(sdk); // offline operation: no other writer or worker
+    let owning_clone = sdk.clone();
+    drop(sdk);
+    let busy = cli(&["ops", "cancel", db, &job, "--offline"]);
+    assert!(!busy.status.success());
+    assert!(!String::from_utf8_lossy(&busy.stderr).contains(db));
+    assert!(Sdk::open(db, Options::default()).is_err());
+    assert_eq!(
+        output(cli(&["ops", "inspect", db, "--run", &job]))["jobs"][0]["state"],
+        "Enqueued"
+    );
+    drop(owning_clone); // only now is the exclusive owner gone
     assert!(!cli(&["ops", "cancel", db, &job]).status.success());
     assert_eq!(
         output(cli(&["ops", "inspect", db, "--run", &job, "--limit", "1"]))["jobs"][0]["state"],

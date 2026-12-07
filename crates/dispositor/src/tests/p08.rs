@@ -284,7 +284,15 @@ async fn p08_live_and_historical_windows_are_bound_and_resumable() {
         .replace("/old/", "/new/")
         .replace("America/New_York", "UTC");
     let new = lower(&new_yaml, &b).unwrap();
-    sdk.activate_keryx_poller(&new, true).await.unwrap();
+    sdk.replace_desired(std::slice::from_ref(&new), Retirement::Drain)
+        .await
+        .unwrap();
+    drop(sdk);
+    let sdk = open();
+    assert_eq!(
+        sdk.resume_desired().await.unwrap()[0].revision(),
+        new.revision()
+    );
     clock.set("2026-03-09T00:01:00Z");
     drain(&sdk).await;
     let pages = wire.pages.lock().unwrap().clone();

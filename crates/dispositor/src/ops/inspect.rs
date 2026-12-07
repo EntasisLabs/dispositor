@@ -1,4 +1,4 @@
-use super::{job_id, known_job, revision_id, safe_link, work};
+use super::{RevisionLifecycle, job_id, known_job, revision_id, safe_link, work};
 use crate::{
     IntegrationPlan, Sdk,
     execution::Work,
@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::Serialize;
 use stasis::{
+    application::runtime::sqlite_runtime::SqliteRuntime,
     domain::{
         errors::Result,
         runtime::{
@@ -65,6 +66,9 @@ pub struct JobInspection {
     pub causation: String,
     pub revision: Option<String>,
     pub docket: Option<(String, String)>,
+    pub revision_lifecycle: Option<RevisionLifecycle>,
+    /// Policy fence only; not a complete resume eligibility decision.
+    pub resume_blocked_by_cancel: bool,
     pub kind: Option<String>,
     pub run: Option<String>,
     pub record: Option<String>,
@@ -109,6 +113,7 @@ fn diagnostic(message: &str) -> &'static str {
     }
     allow!(
         "job cancelled",
+        "retired docket revision",
         "delivery unknown outcome; remote acceptance possible",
         "delivery permanent rejection",
         "delivery retryable rejection",
@@ -178,6 +183,8 @@ fn project(job: Job, run_filter: Option<&str>) -> Option<JobInspection> {
         causation: safe_link(&job.causation_id, revision),
         revision: revision.map(str::to_owned),
         docket: None,
+        revision_lifecycle: None,
+        resume_blocked_by_cancel: false,
         id: job.id,
         kind,
         run,
@@ -199,6 +206,38 @@ fn project(job: Job, run_filter: Option<&str>) -> Option<JobInspection> {
             .or_else(|| work.is_none().then_some("unsupported work metadata"))
             .map(str::to_owned),
     })
+}
+
+/// An inspection-only handle. It cannot perform execution or lifecycle changes,
+/// and can coexist with the owning runtime. Stasis can initialize ledger schema
+/// when opening an older ledger; this is not a filesystem read-only mode.
+pub struct InspectionLedger(Sdk);
+
+impl InspectionLedger {
+    pub fn open(path: &str) -> Result<Self> {
+        if path.starts_with("file:") || !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return Err(error("operator database must be an existing regular file"));
+        }
+        let open = || {
+            Sdk::with_runtime(
+                SqliteRuntime::open_path(path)?,
+                Default::default(),
+                None,
+                None,
+            )
+        };
+        open()
+            .map(Self)
+            .map_err(|_| error("operator ledger unavailable"))
+    }
+
+    pub async fn inspect(&self) -> Result<Inspection> {
+        self.inspect_ops(InspectionQuery::default()).await
+    }
+
+    pub async fn inspect_ops(&self, query: InspectionQuery<'_>) -> Result<Inspection> {
+        self.0.inspect_ops(query).await
+    }
 }
 
 impl Sdk {
@@ -252,15 +291,30 @@ impl Sdk {
         }
         let mut jobs: Vec<_> = rows.into_values().collect();
         let next_after = more.then(|| jobs.last().expect("nonempty truncated page").id.clone());
-        let mut plans: HashMap<String, Option<IntegrationPlan>> = HashMap::new();
+        let mut plans: HashMap<String, Option<(IntegrationPlan, RevisionLifecycle)>> =
+            HashMap::new();
         let mut states_on_page = BTreeMap::new();
         for row in &mut jobs {
             *states_on_page.entry(row.state.clone()).or_insert(0) += 1;
             if let Some(revision) = &row.revision {
-                let plan = plans
-                    .entry(revision.clone())
-                    .or_insert_with(|| self.engine.plan(revision).ok());
-                if let Some(plan) = plan {
+                let plan = match plans.entry(revision.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let plan = match self.engine.plan(revision) {
+                            Ok(plan) => Some({
+                                let lifecycle = self.revision_lifecycle(&plan)?;
+                                (plan, lifecycle)
+                            }),
+                            Err(_) => None,
+                        };
+                        entry.insert(plan)
+                    }
+                };
+                if let Some((plan, lifecycle)) = plan {
+                    row.revision_lifecycle = Some(*lifecycle);
+                    row.resume_blocked_by_cancel = row.state == "DeadLetter"
+                        && (*lifecycle == RevisionLifecycle::Canceled
+                            || self.resume_blocked(revision, &row.id, row.incarnation)?);
                     let d = plan.docket();
                     if label(&d.tenant) && label(&d.integration) {
                         row.docket = Some((d.tenant.clone(), d.integration.clone()));

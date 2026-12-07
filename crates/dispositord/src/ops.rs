@@ -1,7 +1,7 @@
 //! Local operator CLI. No mutation endpoints on the daemon HTTP listener.
 use dispositor::{
     Options, Sdk,
-    ops::{DuplicateRisk, InspectionQuery, ResumeTicket},
+    ops::{DuplicateRisk, InspectionLedger, InspectionQuery, ResumeTicket},
 };
 use serde_json::json;
 
@@ -24,7 +24,7 @@ pub(super) async fn legacy_inspect(args: &[String]) -> Result<()> {
 }
 
 async fn print_view(db: &str, query: InspectionQuery<'_>) -> Result<()> {
-    let view = open(db)?.inspect_ops(query).await?;
+    let view = InspectionLedger::open(db)?.inspect_ops(query).await?;
     println!("{}", serde_json::to_string_pretty(&view)?);
     Ok(())
 }

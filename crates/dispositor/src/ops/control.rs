@@ -1,4 +1,4 @@
-use super::{derived_id, job_id, revision_id, work};
+use super::{RevisionLifecycle, derived_id, job_id, revision_id, work};
 use crate::{
     Sdk,
     execution::Work,
@@ -32,6 +32,7 @@ pub enum ControlError {
     Unsupported,
     StaleTarget,
     RevisionNotActive,
+    RevisionCanceled,
     DuplicateRiskNotAcknowledged,
     Capacity,
     LedgerUnavailable,
@@ -45,7 +46,8 @@ impl std::fmt::Display for ControlError {
             Self::NotFound => "job not found",
             Self::Unsupported => "unsupported operator transition",
             Self::StaleTarget => "job is no longer in the selected state or cycle",
-            Self::RevisionNotActive => "exact single-docket revision is not active",
+            Self::RevisionNotActive => "exact docket revision is not active",
+            Self::RevisionCanceled => "operator target is fenced by revision cancellation",
             Self::DuplicateRiskNotAcknowledged => "duplicate side effect risk must be acknowledged",
             Self::Capacity => "admission capacity exceeded",
             Self::LedgerUnavailable => "operator ledger unavailable",
@@ -74,8 +76,15 @@ impl Sdk {
         Ok((job, work))
     }
 
-    fn single_active_revision(&self) -> Result<Option<String>> {
-        let mut active: Vec<String> = self
+    fn require_supported_operator_mode(&self) -> Result<()> {
+        if self
+            .managed()
+            .map_err(|_| ControlError::LedgerUnavailable)?
+        {
+            return Ok(());
+        }
+        // Legacy multi-docket writers have no explicit retirement policy.
+        let active: Vec<String> = self
             .engine
             .rt
             .job_store
@@ -87,16 +96,10 @@ impl Sdk {
         if active.len() > 1 {
             return Err(ControlError::Unsupported);
         }
-        Ok(active.pop())
+        Ok(())
     }
 
-    // This is a baseline single-owner policy: callers must hold SDK intake across
-    // the check and mutation. Never treat retained plan existence as admission.
-    // The multi-docket/cross-process lifecycle fence belongs at this seam.
-    fn require_single_operator_revision(&self, revision: &str) -> Result<crate::IntegrationPlan> {
-        if self.single_active_revision()?.as_deref() != Some(revision) {
-            return Err(ControlError::RevisionNotActive);
-        }
+    fn retained_operator_plan(&self, revision: &str) -> Result<crate::IntegrationPlan> {
         self.engine
             .plan(revision)
             .map_err(|_| ControlError::LedgerUnavailable)
@@ -106,8 +109,9 @@ impl Sdk {
     /// It is not a run-wide cascade and cannot retract an external send.
     pub async fn cancel_job(&self, id: &str) -> Result<bool> {
         let _intake = self.intake.lock().await;
-        self.single_active_revision()?;
-        self.control_target(id).await?;
+        self.require_supported_operator_mode()?;
+        let (_, work) = self.control_target(id).await?;
+        self.retained_operator_plan(work.revision())?;
         self.engine
             .rt
             .cancel(id)
@@ -143,7 +147,22 @@ impl Sdk {
         if policy != DuplicateRisk::Acknowledge {
             return Err(ControlError::DuplicateRiskNotAcknowledged);
         }
-        self.require_single_operator_revision(ticket.revision)?;
+        self.require_supported_operator_mode()?;
+        let plan = self.retained_operator_plan(ticket.revision)?;
+        match self
+            .revision_lifecycle(&plan)
+            .map_err(|_| ControlError::LedgerUnavailable)?
+        {
+            RevisionLifecycle::Canceled => return Err(ControlError::RevisionCanceled),
+            RevisionLifecycle::Inactive => return Err(ControlError::RevisionNotActive),
+            RevisionLifecycle::Active | RevisionLifecycle::Draining => {}
+        }
+        if self
+            .resume_blocked(ticket.revision, ticket.job_id, ticket.incarnation)
+            .map_err(|_| ControlError::LedgerUnavailable)?
+        {
+            return Err(ControlError::RevisionCanceled);
+        }
         // Same transition as Stasis replay_dead_letter, but that API re-reads by
         // ID. Use the pinned native control-plane CAS on this exact snapshot.
         job.state = JobState::Enqueued;
@@ -205,10 +224,26 @@ impl Sdk {
         {
             return Err(ControlError::Unsupported);
         }
-        let plan = self.require_single_operator_revision(revision)?;
+        // The owning intake guard stays held from the exact active check
+        // through Stasis insertion (including the idempotent lookup).
+        self.require_supported_operator_mode()?;
+        let plan = self.retained_operator_plan(revision)?;
+        match self
+            .revision_lifecycle(&plan)
+            .map_err(|_| ControlError::LedgerUnavailable)?
+        {
+            RevisionLifecycle::Active => {}
+            RevisionLifecycle::Canceled => return Err(ControlError::RevisionCanceled),
+            RevisionLifecycle::Draining | RevisionLifecycle::Inactive => {
+                return Err(ControlError::RevisionNotActive);
+            }
+        }
         if !plan.docket().webhook
             || plan.http_receiver().is_some()
             || plan.native_receiver().is_some()
+            || plan.http_source().is_some()
+            || plan.has_http_forwarding()
+            || !plan.native_destinations().is_empty()
         {
             return Err(ControlError::Unsupported);
         }

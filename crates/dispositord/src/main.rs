@@ -3,6 +3,7 @@ mod ops;
 mod p01;
 mod p03;
 mod p10;
+mod p11;
 
 use axum::{
     Json, Router,
@@ -203,7 +204,7 @@ async fn wait_shutdown() {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; ops ...; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-keryx|run-keryx-poller|run-keryx-matrix PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-keryx, run-keryx-poller, run-keryx-matrix and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
+    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; ops ...; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-desired MANIFEST DB or run-keryx|run-keryx-poller|run-keryx-matrix PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-desired, run-keryx, run-keryx-poller, run-keryx-matrix and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
     match args.get(1).map(String::as_str) {
         Some("docket") => return docket_cli(&args[2..]),
         Some("validate" | "plan") => {
@@ -250,7 +251,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Some(
-            "run" | "run-native-fixture" | "run-keryx" | "run-keryx-poller" | "run-keryx-matrix",
+            "run" | "run-native-fixture" | "run-keryx" | "run-keryx-poller" | "run-keryx-matrix"
+            | "run-desired",
         ) => {
             let file = args.get(2).ok_or(usage)?.clone();
             let db = args.get(3).ok_or(usage)?;
@@ -266,7 +268,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let keryx_mode = args[1] == "run-keryx";
             let matrix_mode = args[1] == "run-keryx-matrix";
             let poller_mode = matrix_mode || args[1] == "run-keryx-poller";
-            let read_candidate = if keryx_mode || poller_mode {
+            let desired_mode = args[1] == "run-desired";
+            let read_candidate = if desired_mode {
+                p11::read
+            } else if keryx_mode || poller_mode {
                 p01::read
             } else {
                 read_docket
@@ -274,7 +279,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let input = read_candidate(&file);
             // Bind the management/HTTP socket before activation starts listeners.
             let listener = tokio::net::TcpListener::bind(address).await?;
-            let (sdk, mut previous, mut ingress) = if poller_mode {
+            let management = listener.local_addr()?;
+            let mut desired = None;
+            let (sdk, mut previous, mut ingress) = if desired_mode {
+                let sdk = open(db, concurrency, false)?;
+                sdk.install_native_egress(Arc::new(p10::Egress::default()))?;
+                let mut host = p11::Host::default();
+                let proposed = match input.as_ref() {
+                    Ok(text) => host.apply(&sdk, text, management).await,
+                    Err(_) => Err(io::Error::other("could not read desired set")),
+                };
+                let previous = if let Err(rejected) = proposed {
+                    host.resume(&sdk, management).await.map_err(|resume| io::Error::other(format!("desired startup rejected: {rejected}; retained startup failed: {resume}")))?;
+                    eprintln!("desired startup rejected; resumed verified committed set");
+                    None
+                } else {
+                    input.ok()
+                };
+                desired = Some(host);
+                (sdk, previous, None)
+            } else if poller_mode {
                 let backend = Arc::new(grapheme_backend(true)?);
                 let sdk = p01::start_poller(
                     db,
@@ -332,11 +356,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let watch_sdk = sdk.clone();
             let (watch_stop, mut shutdown) = tokio::sync::watch::channel(());
             let watcher = tokio::spawn(async move {
+                let mut last_rejection = None;
                 loop {
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => break,
                         _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                    if let Some(host) = desired.as_mut() {
+                        match read_candidate(&file) {
+                            Ok(text) if previous.as_ref() != Some(&text) => {
+                                match host.apply(&watch_sdk, &text, management).await {
+                                    Ok(()) => {
+                                        previous = Some(text);
+                                        last_rejection = None;
+                                        eprintln!("activated desired docket set");
+                                    }
+                                    Err(error) => {
+                                        let message = error.to_string();
+                                        if last_rejection.as_ref() != Some(&message) {
+                                            eprintln!("desired candidate rejected: {message}");
+                                            last_rejection = Some(message);
+                                        }
+                                    }
+                                }
+                            }
+                            // Absence is not authorization to remove all dockets.
+                            Err(_) if last_rejection.as_deref() != Some("unreadable") => {
+                                eprintln!("desired candidate unavailable; retaining committed set");
+                                last_rejection = Some("unreadable".into());
+                            }
+                            _ => {}
+                        }
+                        continue;
                     }
                     match read_candidate(&file) {
                         Ok(text) if previous.as_ref() != Some(&text) => {
@@ -413,6 +465,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ => {}
                     }
                 }
+                if let Some(host) = desired {
+                    host.stop().await;
+                }
                 if let Some(ingress) = ingress {
                     ingress.stop().await;
                 }
@@ -451,7 +506,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 })
             });
-            let app = if keryx_mode {
+            let app = if keryx_mode || desired_mode {
                 p03::router(sdk)
             } else {
                 router(sdk)

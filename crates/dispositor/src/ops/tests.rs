@@ -333,3 +333,5 @@ async fn cancel_fences_stale_commit_and_unknown_metadata_is_never_echoed() {
         .unwrap();
     assert_eq!(sdk.cancel_job(&id).await, Err(ControlError::Unsupported));
 }
+
+mod combined;

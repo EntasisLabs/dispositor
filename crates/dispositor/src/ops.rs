@@ -1,9 +1,51 @@
-//! Redacted operator projections and explicit single-docket controls.
+//! Redacted operator projections and explicit local controls.
 mod control;
 mod inspect;
 
 pub use control::{ControlError, DuplicateRisk, ResumeTicket};
-pub use inspect::{Inspection, InspectionQuery, JobInspection, MAX_INSPECTION_ROWS};
+pub use inspect::{
+    Inspection, InspectionLedger, InspectionQuery, JobInspection, MAX_INSPECTION_ROWS,
+};
+
+use crate::{IntegrationPlan, Sdk};
+use serde::Serialize;
+use stasis::domain::errors::Result;
+
+/// Lifecycle of the exact retained docket revision, not of the job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionLifecycle {
+    Active,
+    Draining,
+    Canceled,
+    Inactive,
+}
+
+impl Sdk {
+    fn revision_lifecycle(&self, plan: &IntegrationPlan) -> Result<RevisionLifecycle> {
+        let d = plan.docket();
+        let (retired, active, managed): (bool, bool, bool) = self.engine.rt.job_store.session().query_opt(
+            "SELECT EXISTS(SELECT 1 FROM dispositor_retirement WHERE revision=?3),
+                    EXISTS(SELECT 1 FROM dispositor_active WHERE tenant=?1 AND integration=?2 AND revision=?3),
+                    EXISTS(SELECT 1 FROM dispositor_desired WHERE id=1)",
+            (&d.tenant, &d.integration, &plan.revision().0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?.expect("SQLite SELECT without FROM returns one row");
+        Ok(match (retired, active, managed) {
+            (true, _, _) => RevisionLifecycle::Canceled,
+            (_, true, _) => RevisionLifecycle::Active,
+            (_, _, true) => RevisionLifecycle::Draining,
+            _ => RevisionLifecycle::Inactive,
+        })
+    }
+
+    fn resume_blocked(&self, revision: &str, job_id: &str, incarnation: u64) -> Result<bool> {
+        Ok(self.engine.rt.job_store.session().query_opt(
+            "SELECT 1 FROM dispositor_resume_fence WHERE revision=?1 AND job_id=?2 AND incarnation=?3",
+            (revision, job_id, incarnation), |row| row.get::<_, i64>(0),
+        )?.is_some())
+    }
+}
 
 use crate::{execution::Work, sdk::schedule_id};
 use stasis::domain::runtime::{

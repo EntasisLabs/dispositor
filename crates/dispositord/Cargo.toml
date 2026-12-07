@@ -21,6 +21,7 @@ sha2 = "0.10"
 subtle = "2.6"
 
 [dev-dependencies]
+stasis = { package = "stasis-rs", git = "https://github.com/EntasisLabs/stasis", rev = "c40adec2007c5dacf4fc46151d63f7e514195349", default-features = false, features = ["sqlite"] }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 wat = "1"
