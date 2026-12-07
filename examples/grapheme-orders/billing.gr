@@ -1,0 +1,10 @@
+import projection from "example/projection"
+
+// Rename and select billing fields. Keep money as integer minor units.
+query ToBilling($input: Any) {
+  projection.emit(value: {
+    invoice_ref: $input.payload.order_id,
+    customer_ref: $input.payload.customer_id,
+    amount: { minor_units: $input.payload.total_cents, currency: $input.payload.currency }
+  })
+}

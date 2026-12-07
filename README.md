@@ -12,42 +12,9 @@ You describe the source, transform, and destinations in a YAML file called a **d
 
 ## Try it locally
 
-**You’ll need:** Rust/Cargo, Python 3, `curl`, and free local ports `8080` and `9010`. No credentials, external service, or custom transform required for the demo.
+Start with the **[Examples guide](examples/README.md)**. The [HTTP fan-out walkthrough](examples/README.md#1-send-one-webhook-to-two-destinations) sends a synthetic order to two local destinations and shows how to verify admission, an independent retry, and the bodies the destinations actually received.
 
-You’ll send a sample order through a webhook to two mock destinations. The demo passes the payload through unchanged so you can focus on delivery.
-
-**1. Start the mock source and destinations.** From the repo root:
-
-```sh
-python3 examples/http-fixture.py
-```
-
-**2. Check the configuration and start Dispositor.** In a second terminal at the repo root:
-
-```sh
-mkdir -p .scratch
-cargo run --locked -p dispositord -- validate examples/native-http.yaml
-cargo run --locked -p dispositord -- plan examples/native-http.yaml
-cargo run --locked -p dispositord -- run-native-fixture examples/native-http.yaml .scratch/dispositor.db
-```
-
-Open [the example YAML](examples/native-http.yaml) to see the webhook, the polling schedule, and the two destinations (`a` and `b`). `validate` checks the file; `plan` shows what Dispositor compiled from it.
-
-**3. Send an order and check where it went.** Once the daemon is listening, run these in a third terminal:
-
-```sh
-curl -i -H 'Content-Type: application/json' -H 'Idempotency-Key: order-1001' \
-  --data '{"id":"order-1001","payload":{"order_id":"1001","total_cents":2499}}' \
-  http://127.0.0.1:8080/webhooks/fixture/two-page-http
-curl -sS http://127.0.0.1:8080/inspect
-curl -sS http://127.0.0.1:9010/stats
-```
-
-- **`202 Accepted` means saved for processing, not delivered.** Repeating the request with the same `Idempotency-Key` refers to the original submission, even if the body changes. Use a new key for a new event.
-- **`/inspect` shows job state and delivery attempts.** Work runs in the background, so check again if it’s still in progress.
-- **`/stats` counts requests and unique delivery keys per destination.** The mock destination `b` rejects its first request, so a retry shows up as an extra request with the same key. Scheduled polling starts at the next UTC minute, so the totals may include pulled records as well as your webhook.
-
-Stop the daemon and fixture with `Ctrl-C` when you’re done.
+Then try the **[Grapheme order mappings](examples/grapheme-orders/README.md)**: edit a real mapping, compile and publish its bundle, and compare the delivered billing and warehouse JSON against the expected output. Both walkthroughs run on loopback with synthetic data.
 
 ## What you can build
 
@@ -68,7 +35,7 @@ Stop the daemon and fixture with `Ctrl-C` when you’re done.
 
 ## Where to go next
 
-- **Configure an integration:** Start with the [examples](examples/) and read the [docket reference](docs/keryx-docket.md). It distinguishes what the KeryxFlux-compatible syntax can express from what Dispositor can execute. Dispositor does not load CLR plugins or provide full KeryxFlux runtime parity.
+- **Configure an integration:** Start with the [examples guide](examples/README.md) and read the [docket reference](docs/keryx-docket.md). It distinguishes what the KeryxFlux-compatible syntax can express from what Dispositor can execute. Dispositor does not load CLR plugins or provide full KeryxFlux runtime parity.
 - **Run your own mapping or embed the runtime:** See the [execution guide](docs/execution.md) for bundle setup, the standalone daemon, and the Rust SDK.
 - **Roll out changes or investigate failures:** See the [configuration rollout guide](docs/declarative-lifecycle.md) and the [operator guide](docs/p12-operator-tools.md).
 - **Work on Dispositor:** The workspace contains `dispositor-core` (configuration and plans), `dispositor` (SDK and HTTP runtime), `dispositord` (daemon and CLI), `dispositor-grapheme` (transform bridge), and protocol adapter crates. See the [verification notes](docs/combined-verification.md) for test commands. RabbitMQ broker tests need a disposable broker and aren’t part of the offline workspace run.

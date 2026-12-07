@@ -1,0 +1,13 @@
+# Native fixture: webhook only, so polling cannot change the demo counts.
+version: 1
+tenant: fixture
+integration: http-fanout
+webhook: true
+transform:
+  entrypoint: echo
+  artifact_digest: native-fixture
+destinations:
+  - id: a
+    url: http://127.0.0.1:9010/a
+  - id: b
+    url: http://127.0.0.1:9010/b

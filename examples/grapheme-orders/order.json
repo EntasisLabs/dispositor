@@ -1,0 +1,12 @@
+{
+  "id": "order-1042",
+  "payload": {
+    "order_id": "ORD-1042",
+    "customer_id": "C-37",
+    "total_cents": 2499,
+    "currency": "USD",
+    "shipping": {"postal_code": "02139", "country": "US"},
+    "items": [{"sku": "MUG-BLUE", "quantity": 2}],
+    "storefront_note": "synthetic; neither destination needs this"
+  }
+}

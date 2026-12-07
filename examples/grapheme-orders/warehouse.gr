@@ -1,0 +1,10 @@
+import projection from "example/projection"
+
+// The warehouse needs item and routing data, not the billing amount.
+query ToWarehouse($input: Any) {
+  projection.emit(value: {
+    fulfillment_ref: $input.payload.order_id,
+    ship_to: { postal_code: $input.payload.shipping.postal_code, country: $input.payload.shipping.country },
+    items: $input.payload.items
+  })
+}

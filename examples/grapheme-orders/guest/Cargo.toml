@@ -1,0 +1,17 @@
+[package]
+name = "dispositor-example-projection"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Build only when running the example, not as part of the engine workspace.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+
+[profile.dev]
+opt-level = "s"
+debug = 0
+incremental = false
+strip = "debuginfo"

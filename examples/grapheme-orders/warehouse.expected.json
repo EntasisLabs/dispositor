@@ -1,0 +1,5 @@
+{
+  "fulfillment_ref": "ORD-1042",
+  "ship_to": {"postal_code": "02139", "country": "US"},
+  "items": [{"sku": "MUG-BLUE", "quantity": 2}]
+}

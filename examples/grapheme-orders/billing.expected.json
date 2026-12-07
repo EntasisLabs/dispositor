@@ -1,0 +1,5 @@
+{
+  "invoice_ref": "ORD-1042",
+  "customer_ref": "C-37",
+  "amount": {"minor_units": 2499, "currency": "USD"}
+}
