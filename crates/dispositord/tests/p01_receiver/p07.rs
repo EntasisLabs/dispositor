@@ -6,7 +6,12 @@ use axum::{
     routing::get,
 };
 use dispositor::contracts::keryx::{MatrixBinding, compile_yaml, lower_matrix};
+use dispositor::ops::InspectionLedger;
 use sha2::{Digest, Sha256};
+use stasis::{
+    application::runtime::sqlite_runtime::SqliteRuntime,
+    ports::outbound::runtime::job_store::JobStore,
+};
 use std::{collections::HashSet, os::unix::fs::PermissionsExt};
 use tokio::sync::Semaphore;
 
@@ -236,6 +241,24 @@ async fn authenticated_matrix_restarts_with_bounded_overlap_and_healthy_progress
             )
         );
     }
+    let third = candidate.plans()[2].docket();
+    let third_root = view
+        .poll(&third.tenant, &third.integration, "same-run-key")
+        .await
+        .unwrap();
+    assert!(roots.insert(third_root.clone()));
+    drop(view);
+    // Keep the third pair out of the first wave, then release it while the
+    // first two occupy the lanes. The fixture uses native Stasis scheduling,
+    // not a second SDK owner or a product administration endpoint.
+    let runtime = SqliteRuntime::open_path(db.to_str().unwrap()).unwrap();
+    let change_due = async |at| {
+        let mut job = runtime.job_store.get(&third_root).await.unwrap().unwrap();
+        job.scheduled_at = at;
+        runtime.job_store.save(job).await.unwrap();
+    };
+    change_due(runtime.clock().now() + std::time::Duration::from_secs(60)).await;
+    let view = InspectionLedger::open(db.to_str().unwrap()).unwrap();
     // A bad startup package must resume the entire previously reviewed set.
     replace(
         &package,
@@ -249,14 +272,7 @@ async fn authenticated_matrix_restarts_with_bounded_overlap_and_healthy_progress
     .await;
     // Add the third runnable pair only after the first two have entered;
     // the test is about capacity, not the order in which workers wake up.
-    let third = candidate.plans()[2].docket();
-    assert!(
-        roots.insert(
-            view.poll(&third.tenant, &third.integration, "same-run-key")
-                .await
-                .unwrap()
-        )
-    );
+    change_due(runtime.clock().now()).await;
     sleep(Duration::from_millis(450)).await;
     {
         let gets = wire.gets.lock().unwrap();

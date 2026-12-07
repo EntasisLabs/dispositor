@@ -44,6 +44,7 @@ pub(crate) struct Engine {
     pub compiled_poll_lane: tokio::sync::Mutex<()>,
     pub matrix_lanes: crate::matrix::Lanes,
     pub options: Options,
+    pub _owner: Option<std::fs::File>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -854,10 +855,24 @@ fn settle_delivery(
 impl JobConsumer<Work> for std::sync::Weak<Engine> {
     async fn consume(&self, work: Work, ctx: JobContext) -> JobResult<Value> {
         let engine = self.upgrade().ok_or_else(|| fatal("SDK closed"))?;
+        if engine
+            .retired(work.revision())
+            .map_err(|_| retry("retirement check unavailable"))?
+        {
+            engine
+                .rt
+                .cancel(&ctx.job_id)
+                .await
+                .map_err(|_| retry("cancellation fence unavailable"))?;
+            return Err(fatal("retired docket revision"));
+        }
+        let mut cancellation = ctx.cancellation.clone();
         let execution = engine.execute(work, ctx.clone());
         tokio::pin!(execution);
         loop {
             tokio::select! {
+                biased;
+                _=async { let _ = cancellation.wait_for(|canceled| *canceled).await; }=>return Err(fatal("execution canceled")),
                 result=&mut execution=>return result,
                 _=tokio::time::sleep(Duration::from_secs(10))=>{
                     ctx.heartbeat().await.map_err(|_|retry("execution authority renewal failed"))?;

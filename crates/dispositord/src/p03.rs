@@ -190,7 +190,7 @@ async fn receive(
     let Ok(plan) = intake.sdk.active(&tenant, &integration) else {
         return reject(StatusCode::NOT_FOUND, "receiver not active");
     };
-    if plan.native_receiver().is_some() {
+    if !plan.docket().webhook || plan.native_receiver().is_some() {
         return reject(StatusCode::NOT_FOUND, "receiver not active");
     }
     let tenant = &plan.docket().tenant;

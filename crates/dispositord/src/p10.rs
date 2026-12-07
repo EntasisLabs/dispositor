@@ -235,9 +235,15 @@ impl Ingress {
     pub fn matches(&self, plan: &IntegrationPlan) -> bool {
         self.revision == plan.revision().0
     }
-    pub async fn stop(self) {
+    pub(super) fn address(&self) -> Option<SocketAddr> {
+        self.address
+    }
+    pub(super) fn begin_stop(self) -> JoinHandle<()> {
         drop(self.stop);
-        let _ = self.task.await;
+        self.task
+    }
+    pub async fn stop(self) {
+        let _ = self.begin_stop().await;
     }
 }
 

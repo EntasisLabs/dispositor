@@ -110,7 +110,7 @@ impl Ledger {
     }
 
     async fn persisted(&self) -> Vec<dispositor::JobInspection> {
-        Sdk::open(&self.path, self.options.clone())
+        dispositor::ops::InspectionLedger::open(&self.path)
             .unwrap()
             .inspect()
             .await
@@ -290,7 +290,7 @@ async fn failed_admission_and_stale_revision_never_ack_accept() {
 
 #[tokio::test]
 async fn lost_ack_after_commit_replays_same_job_on_restart() {
-    let mut ledger = Ledger::new(Options::default());
+    let ledger = Ledger::new(Options::default());
     let plan = ledger.plan().await;
     let server = Server::start(receiver(
         &ledger,
@@ -322,7 +322,20 @@ async fn lost_ack_after_commit_replays_same_job_on_restart() {
     let jobs = ledger.persisted().await;
     assert_eq!(jobs.len(), 1);
     let job = &jobs[0].id;
-    ledger.sdk = Sdk::open(&ledger.path, ledger.options.clone()).unwrap();
+    let Ledger {
+        _dir,
+        path,
+        options,
+        sdk,
+    } = ledger;
+    drop(sdk);
+    let sdk = Sdk::open(&path, options.clone()).unwrap();
+    let ledger = Ledger {
+        _dir,
+        path,
+        options,
+        sdk,
+    };
     let restarted = Server::start(receiver(
         &ledger,
         plan,

@@ -6,7 +6,6 @@ use crate::{
     },
     execution::{Engine, Work},
 };
-use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stasis::{
@@ -22,6 +21,8 @@ use stasis::{
 };
 use std::{
     collections::HashMap,
+    fs::{self, File, OpenOptions},
+    path::Path,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -77,7 +78,7 @@ pub(crate) fn transform_error(kind: TransformFailureKind) -> &'static str {
 #[derive(Clone)]
 pub struct Sdk {
     pub(crate) engine: Arc<Engine>,
-    intake: Arc<Mutex<()>>,
+    pub(crate) intake: Arc<Mutex<()>>,
     lanes: Arc<Semaphore>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -89,7 +90,7 @@ pub enum ReceiverAdmissionError {
     Uncertain,
 }
 
-enum AdmissionFailure {
+pub(crate) enum AdmissionFailure {
     Capacity,
     Deadline,
     Ledger(StasisError),
@@ -180,21 +181,94 @@ impl Sdk {
         {
             return Err(error("invalid SDK limits"));
         }
-        let rt = SqliteRuntime::open_path(path)?;
-        Self::from_runtime_inner(rt, options, backend)
+        if path == ":memory:" {
+            // Stasis allocates a private in-memory ledger per open.
+            return Self::with_runtime(SqliteRuntime::open_memory()?, options, backend, None);
+        }
+        if path.is_empty() || path.starts_with("file:") {
+            return Err(error("expected a local SQLite file path"));
+        }
+        let (db, owner) = Self::lock_file_owner(Path::new(path))?;
+        let rt =
+            SqliteRuntime::open_path(db.to_str().ok_or_else(|| error("invalid ledger path"))?)?;
+        Self::with_runtime(rt, options, backend, Some(owner))
     }
+
+    fn lock_file_owner(path: &Path) -> Result<(std::path::PathBuf, File)> {
+        let unavailable = |_| error("operator ledger unavailable");
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(unavailable)?;
+        }
+        if path.exists() && !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return Err(error("expected a regular SQLite file"));
+        }
+        let db_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(unavailable)?;
+        let meta = db_file.metadata().map_err(unavailable)?;
+        if !meta.is_file() {
+            return Err(error("expected a regular SQLite file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(error("hard-linked SQLite ledgers are unsupported"));
+            }
+        }
+        let db = path.canonicalize().map_err(unavailable)?;
+        let mut sidecar = db.as_os_str().to_owned();
+        sidecar.push(".dispositor-owner.lock");
+        // Do not lock the database inode: on Darwin an exclusive flock on it
+        // prevents SQLite from taking its own WAL/transaction locks.
+        let owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sidecar)
+            .map_err(unavailable)?;
+        if !owner.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(error("invalid ledger ownership file"));
+        }
+        owner
+            .try_lock()
+            .map_err(|_| error("exclusive ledger ownership unavailable"))?;
+        Ok((db, owner))
+    }
+
     #[cfg(test)]
     pub(crate) fn from_runtime(rt: SqliteRuntime, options: Options) -> Result<Self> {
         Self::from_runtime_inner(rt, options, None)
     }
+    #[cfg(test)]
     pub(crate) fn from_runtime_inner(
         rt: SqliteRuntime,
         options: Options,
         backend: Option<Arc<dyn DurableTransform>>,
     ) -> Result<Self> {
+        Self::with_runtime(rt, options, backend, None)
+    }
+
+    pub(crate) fn with_runtime(
+        rt: SqliteRuntime,
+        options: Options,
+        backend: Option<Arc<dyn DurableTransform>>,
+        owner: Option<File>,
+    ) -> Result<Self> {
         let session = rt.job_store.session();
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_plan(revision TEXT PRIMARY KEY, docket TEXT NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_active(tenant TEXT NOT NULL,integration TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(tenant,integration))",[])?;
+        session.execute(
+            "CREATE TABLE IF NOT EXISTS dispositor_desired(id INTEGER PRIMARY KEY CHECK(id=1))",
+            [],
+        )?;
+        session.execute("CREATE TABLE IF NOT EXISTS dispositor_retirement(revision TEXT PRIMARY KEY,pending INTEGER NOT NULL)",[])?;
+        session.execute("CREATE TABLE IF NOT EXISTS dispositor_schedule_cutover(revision TEXT PRIMARY KEY, activated_ms INTEGER NOT NULL)",[])?;
+        session.execute("CREATE TABLE IF NOT EXISTS dispositor_resume_fence(revision TEXT NOT NULL,job_id TEXT NOT NULL,incarnation INTEGER NOT NULL,PRIMARY KEY(revision,job_id,incarnation))",[])?;
         let http = || {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -220,6 +294,7 @@ impl Sdk {
             compiled_poll_lane: Mutex::new(()),
             matrix_lanes: Default::default(),
             options,
+            _owner: owner,
         });
         rt.register_consumer::<Work, _>(Arc::downgrade(&engine))?;
         Ok(Self {
@@ -236,7 +311,7 @@ impl Sdk {
             .map_err(|_| error("native egress already installed"))
     }
 
-    fn verify_native_egress(&self, plan: &IntegrationPlan) -> Result<()> {
+    pub(crate) fn verify_native_egress(&self, plan: &IntegrationPlan) -> Result<()> {
         for (destination, delivery) in plan.native_destinations() {
             if !self
                 .engine
@@ -333,6 +408,7 @@ impl Sdk {
     /// Resume a dedicated poller host after rejecting its startup candidate.
     pub async fn resume_single_keryx_poller(&self) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
         let [revision] = revisions.as_slice() else {
             return Err(error("exactly one retained active docket is required"));
@@ -361,6 +437,7 @@ impl Sdk {
 
     pub async fn resume_keryx_matrix(&self) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
         if revisions.is_empty() {
             return Err(error("no retained active matrix"));
@@ -375,7 +452,7 @@ impl Sdk {
         self.reconcile().await
     }
 
-    async fn validate_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
+    pub(crate) async fn validate_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
         crate::contracts::keryx::validate_poller_plan(plan).map_err(|e| error(e.to_string()))?;
         self.validate_schedule(plan)?;
         Self::verify_source_credentials(plan)?;
@@ -402,7 +479,7 @@ impl Sdk {
         Ok(candidate.describe(modules))
     }
 
-    async fn verify_receiver_transform(
+    pub(crate) async fn verify_receiver_transform(
         &self,
         reference: ResolvedTransform,
     ) -> Result<Vec<WasmCapability>> {
@@ -438,13 +515,72 @@ impl Sdk {
     }
 
     fn retain_set(&self, plans: &[IntegrationPlan], exclusive: bool) -> Result<()> {
+        self.ensure_legacy_registry()?;
+        self.write_registry(plans, exclusive, None)
+    }
+
+    fn ensure_legacy_registry(&self) -> Result<()> {
+        if self.managed()? {
+            return Err(error(
+                "managed ledger requires whole desired-set activation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retain_desired(
+        &self,
+        plans: &[IntegrationPlan],
+        retirement: crate::Retirement,
+    ) -> Result<()> {
+        self.write_registry(plans, true, Some(retirement))
+    }
+
+    fn write_registry(
+        &self,
+        plans: &[IntegrationPlan],
+        exclusive: bool,
+        retirement: Option<crate::Retirement>,
+    ) -> Result<()> {
         self.engine.rt.job_store.session().with_tx(|tx| {
+            if let Some(mode) = retirement {
+                tx.execute("INSERT OR IGNORE INTO dispositor_desired(id) VALUES (1)", []).map_err(|_|error("retain desired-set marker failed"))?;
+                let activated_ms = self.engine.rt.clock().now().timestamp_millis();
+                for plan in plans.iter().filter(|p| p.docket().poll.is_some()) {
+                    tx.execute("INSERT INTO dispositor_schedule_cutover(revision,activated_ms)
+                                SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM dispositor_active WHERE revision=?1)
+                                ON CONFLICT(revision) DO UPDATE SET activated_ms=excluded.activated_ms",
+                               (&plan.revision().0, activated_ms)).map_err(|_|error("retain schedule cutover failed"))?;
+                }
+                for plan in plans {
+                    let revision = &plan.revision().0;
+                    // A rollback opens admission for this revision again, not
+                    // for dead letters from before cancellation. The sweep has
+                    // already fenced outstanding work. Record only exclusions
+                    // in Dispositor metadata, using the same Stasis v3 selector.
+                    tx.execute("INSERT OR IGNORE INTO dispositor_resume_fence(revision,job_id,incarnation)
+                                SELECT ?1,job_id,incarnation FROM runtime_job
+                                WHERE EXISTS (SELECT 1 FROM dispositor_retirement WHERE revision=?1)
+                                AND state='DeadLetter'
+                                AND json_extract(payload,'$.job_type')='dispositor.work'
+                                AND json_extract(json_extract(payload,'$.payload_ref'),'$.payload.revision')=?1",
+                               [revision]).map_err(|_|error("retain dead-letter cancellation fence failed"))?;
+                }
+                if mode == crate::Retirement::Cancel {
+                    // Mark old active revisions, then remove marks for all incoming
+                    // revisions below. Unchanged routes never have a retired window.
+                    tx.execute("INSERT INTO dispositor_retirement(revision,pending) SELECT revision,1 FROM dispositor_active WHERE true ON CONFLICT(revision) DO UPDATE SET pending=1", []).map_err(|_|error("retain cancellation intent failed"))?;
+                }
+            }
             if exclusive {
                 tx.execute("DELETE FROM dispositor_active", []).map_err(|_|error("replace active docket failed"))?;
             }
             for plan in plans {
                 let d = plan.docket();
                 let revision = &plan.revision().0;
+                if retirement.is_some() {
+                    tx.execute("DELETE FROM dispositor_retirement WHERE revision=?1", [revision]).map_err(|_|error("reactivate retained revision failed"))?;
+                }
                 let json = plan.canonical_json();
                 tx.execute("INSERT OR IGNORE INTO dispositor_plan(revision,docket) VALUES (?1,?2)",[revision,&json]).map_err(|_|error("retain plan revision failed"))?;
                 tx.execute("INSERT INTO dispositor_active(tenant,integration,revision) VALUES (?1,?2,?3) ON CONFLICT(tenant,integration) DO UPDATE SET revision=excluded.revision",[&d.tenant,&d.integration,revision]).map_err(|_|error("activate plan failed"))?;
@@ -465,6 +601,7 @@ impl Sdk {
 
     async fn resume_single_inner(&self, keryx: bool) -> Result<IntegrationPlan> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
         let [revision] = revisions.as_slice() else {
             return Err(error("exactly one retained active docket is required"));
@@ -482,7 +619,7 @@ impl Sdk {
         self.reconcile().await?;
         Ok(plan)
     }
-    async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
+    pub(crate) async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
         if plan.http_receiver().is_some()
             || plan.has_http_forwarding()
             || plan.http_source().is_some()
@@ -556,6 +693,7 @@ impl Sdk {
     /// Stops intake and future schedules, without canceling any queued revision.
     pub async fn remove(&self, tenant: &str, integration: &str) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         self.engine.rt.job_store.session().execute(
             "DELETE FROM dispositor_active WHERE tenant=?1 AND integration=?2",
             [tenant, integration],
@@ -566,6 +704,7 @@ impl Sdk {
     /// the declaration was removed while the process was down. Work drains.
     pub async fn clear_active(&self) -> Result<()> {
         let _guard = self.intake.lock().await;
+        self.ensure_legacy_registry()?;
         self.engine
             .rt
             .job_store
@@ -573,7 +712,7 @@ impl Sdk {
             .execute("DELETE FROM dispositor_active", [])?;
         self.reconcile().await
     }
-    fn active_revisions(&self) -> Result<Vec<String>> {
+    pub(crate) fn active_revisions(&self) -> Result<Vec<String>> {
         self.engine.rt.job_store.session().query_map(
             "SELECT revision FROM dispositor_active",
             [],
@@ -582,13 +721,24 @@ impl Sdk {
     }
     // Desired configuration is durable separately from execution. Reconcile before
     // every scheduler tick and after reload, repairing a crash between these writes.
-    async fn reconcile(&self) -> Result<()> {
-        let revisions = self.active_revisions()?;
+    pub(crate) async fn reconcile(&self) -> Result<()> {
+        let rows: Vec<(String, Option<i64>)> = self.engine.rt.job_store.session().query_map(
+            "SELECT a.revision,c.activated_ms FROM dispositor_active a
+             LEFT JOIN dispositor_schedule_cutover c ON a.revision=c.revision",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let mut desired = HashMap::new();
-        for revision in revisions {
+        for (revision, activated_ms) in rows {
             let plan = self.engine.plan(&revision)?;
-            if let Some(p) = &plan.docket().poll {
-                desired.insert(schedule_id(&revision), (plan.clone(), p.clone()));
+            if plan.docket().poll.is_some() {
+                let cutoff = activated_ms
+                    .map(|ms| {
+                        chrono::DateTime::from_timestamp_millis(ms)
+                            .ok_or_else(|| error("invalid retained schedule cutover"))
+                    })
+                    .transpose()?;
+                desired.insert(schedule_id(&revision), (plan, cutoff));
             }
         }
         let existing = self.engine.rt.recurring_store.list().await?;
@@ -597,18 +747,27 @@ impl Sdk {
             .filter(|s| s.id.starts_with("dispositor:"))
             .cloned()
         {
-            let enabled = desired.contains_key(&schedule.id);
-            if schedule.enabled != enabled {
+            let entry = desired.remove(&schedule.id);
+            let enabled = entry.is_some();
+            let previous = schedule.next_run_at;
+            if let Some((_, Some(cutoff))) = entry
+                && previous <= cutoff
+            {
+                // Rollback reuses the identity, not the missed slots from an
+                // inactive period. Reapplying an unchanged set never moves it.
+                schedule.next_run_at = schedule.compute_next_run_at(cutoff)?;
+            }
+            if schedule.enabled != enabled || previous != schedule.next_run_at {
                 schedule.enabled = enabled;
                 self.engine.rt.recurring_store.save(schedule).await?;
             }
         }
-        for (id, (plan, _poll)) in desired {
-            if existing.iter().any(|s| s.id == id) {
-                continue;
-            }
-            let schedule = schedule_definition(&plan, self.engine.rt.clock().now())?
-                .ok_or_else(|| error("poll schedule missing"))?;
+        for (_, (plan, cutoff)) in desired {
+            let schedule = schedule_definition(
+                &plan,
+                cutoff.unwrap_or_else(|| self.engine.rt.clock().now()),
+            )?
+            .ok_or_else(|| error("poll schedule missing"))?;
             self.engine.rt.register_recurring(schedule).await?;
         }
         Ok(())
@@ -616,6 +775,7 @@ impl Sdk {
     /// Stasis owns cron materialization, recovery, leases and backoff.
     pub async fn tick(&self) -> Result<usize> {
         let _guard = self.intake.lock().await;
+        self.engine.reconcile_cancellations().await?;
         self.reconcile().await?;
         if self.engine.pending().await? >= self.engine.options.max_pending {
             return Ok(0);
@@ -746,7 +906,12 @@ impl Sdk {
             })
     }
 
-    fn validate_webhook(&self, event_key: &str, record_id: &str, payload: &Value) -> Result<()> {
+    pub(crate) fn validate_webhook(
+        &self,
+        event_key: &str,
+        record_id: &str,
+        payload: &Value,
+    ) -> Result<()> {
         if event_key.is_empty()
             || event_key.len() > 256
             || record_id.is_empty()
@@ -798,6 +963,17 @@ impl Sdk {
         identity: &[&str],
         deadline: Option<tokio::time::Instant>,
     ) -> std::result::Result<String, AdmissionFailure> {
+        self.admit_with_cause(work, identity, deadline, &plan.revision().0)
+            .await
+    }
+
+    pub(crate) async fn admit_with_cause(
+        &self,
+        work: Work,
+        identity: &[&str],
+        deadline: Option<tokio::time::Instant>,
+        causation: &str,
+    ) -> std::result::Result<String, AdmissionFailure> {
         let id = key(identity);
         let preflight = async {
             if let Some(existing) = self
@@ -835,7 +1011,7 @@ impl Sdk {
             max_attempts: 3,
             idempotency_key: id.clone(),
             correlation_id: id.clone(),
-            causation_id: plan.revision().0.clone(),
+            causation_id: causation.into(),
             trace_id: id.clone(),
             input_provenance: None,
             placement: Default::default(),
@@ -863,77 +1039,6 @@ impl Sdk {
         self.engine.rt.recover_stale_now().await?;
         self.engine.rt.process_once_now("default", worker).await
     }
-    pub async fn inspect(&self) -> Result<Inspection> {
-        let active: Vec<(String, String, String)> = self.engine.rt.job_store.session().query_map(
-            "SELECT tenant,integration,revision FROM dispositor_active ORDER BY tenant,integration",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let mut jobs = Vec::new();
-        for state in [
-            JobState::Enqueued,
-            JobState::Leased,
-            JobState::Running,
-            JobState::Succeeded,
-            JobState::Failed,
-            JobState::DeadLetter,
-            JobState::Canceled,
-        ] {
-            for job in self.engine.rt.job_store.list_by_state(state).await? {
-                let work: Option<Work> = serde_json::from_str::<
-                    stasis::domain::runtime::typed_contract::TypedJobEnvelope<Work>,
-                >(&job.payload_ref)
-                .ok()
-                .map(|e| e.payload);
-                let attempts = self.engine.rt.list_job_attempts(&job.id).await?;
-                jobs.push(JobInspection {
-                    id: job.id,
-                    correlation: job.correlation_id,
-                    causation: job.causation_id,
-                    state: format!("{:?}", job.state),
-                    failures: job.attempts,
-                    completed_attempts: attempts.len(),
-                    execution_epoch: job.execution_epoch,
-                    outcomes: attempts
-                        .iter()
-                        .map(|a| format!("{:?}", a.outcome))
-                        .collect(),
-                    revision: work.as_ref().map(|w| w.revision().to_owned()),
-                    kind: work.as_ref().map(|w| w.kind().to_owned()),
-                    destination: work.and_then(|w| {
-                        if let Work::Delivery { destination, .. } = w {
-                            Some(destination)
-                        } else {
-                            None
-                        }
-                    }),
-                    error: job.last_error,
-                });
-            }
-        }
-        jobs.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(Inspection { active, jobs })
-    }
-}
-#[derive(Debug, Serialize)]
-pub struct Inspection {
-    pub active: Vec<(String, String, String)>,
-    pub jobs: Vec<JobInspection>,
-}
-#[derive(Debug, Serialize)]
-pub struct JobInspection {
-    pub id: String,
-    pub correlation: String,
-    pub causation: String,
-    pub revision: Option<String>,
-    pub kind: Option<String>,
-    pub destination: Option<String>,
-    pub state: String,
-    pub failures: u32,
-    pub completed_attempts: usize,
-    pub execution_epoch: u64,
-    pub outcomes: Vec<String>,
-    pub error: Option<String>,
 }
 /// Explicit native test fixture. Production hosts register their own exact refs.
 pub struct NativeEcho;
