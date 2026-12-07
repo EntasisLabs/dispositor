@@ -14,7 +14,7 @@ You describe the source, transform, and destinations in a YAML file called a **d
 
 Start with the **[Examples guide](examples/README.md)**. The [HTTP fan-out walkthrough](examples/README.md#1-send-one-webhook-to-two-destinations) sends a synthetic order to two local destinations and shows how to verify admission, an independent retry, and the bodies the destinations actually received.
 
-Then try the **[Grapheme order mappings](examples/grapheme-orders/README.md)**: edit a real mapping, compile and publish its bundle, and compare the delivered billing and warehouse JSON against the expected output. Both walkthroughs run on loopback with synthetic data.
+Then read the **[Grapheme order mappings](examples/grapheme-orders/README.md)**: see the actual `.gr` source that turns one order into two different JSON payloads for billing and fulfillment.
 
 ## What you can build
 

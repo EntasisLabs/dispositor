@@ -52,7 +52,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:9010/received
 
 ## 2. Map one order to two different schemas
 
-[Build and run the Grapheme order example](grapheme-orders/README.md). It compiles two editable queries, publishes bundles, submits the same synthetic order to two separate docket runs, and compares the **actual HTTP destination bodies** with expected billing and warehouse JSON.
+[Read the Grapheme source and expected JSON](grapheme-orders/README.md) for two mappings from the same synthetic order. To verify the actual HTTP request bodies, run the [optional delivery smoke test](grapheme-orders/SMOKE.md).
 
 ## 3. Find your integration pattern
 
