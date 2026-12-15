@@ -40,6 +40,9 @@ impl Sdk {
     }
 
     fn resume_blocked(&self, revision: &str, job_id: &str, incarnation: u64) -> Result<bool> {
+        let incarnation = i64::try_from(incarnation).map_err(|_| {
+            crate::sdk::error("resume fence incarnation exceeds SQLite INTEGER range")
+        })?;
         Ok(self.engine.rt.job_store.session().query_opt(
             "SELECT 1 FROM dispositor_resume_fence WHERE revision=?1 AND job_id=?2 AND incarnation=?3",
             (revision, job_id, incarnation), |row| row.get::<_, i64>(0),

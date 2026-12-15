@@ -2,7 +2,7 @@
 
 The seeded engine-neutral transform contract is unchanged. `dispositor-core::docket`
 adds a strict version-one YAML model and immutable `IntegrationPlan`. Stasis is
-pinned at `fc5b11e7e3bfd0a1d254748ac90fae635d3436b8`, package `stasis-rs`,
+pinned to crates.io `stasis-rs = "=0.18.0"`,
 `default-features = false`, `features = ["sqlite"]`. Its Grapheme integration is
 not enabled. The standalone host instead uses the independently pinned Grapheme
 bridge for its default `run` mode.
@@ -245,8 +245,8 @@ This is a **trusted-module-only** deployment, not hostile code isolation; see
 
 ### Stasis SQLite upgrade
 
-This local candidate pins `stasis-rs` to unpublished commit `fc5b11e7e3bfd0a1d254748ac90fae635d3436b8`, newer than [v0.17.1](https://github.com/EntasisLabs/stasis/releases/tag/v0.17.1). A fresh checkout without that commit in its Cargo cache cannot resolve this pin from upstream until it is made available. Do not ship the unpublished pin. The earlier v0.15.0 → v0.17.1 SQLite upgrade from schema 4 to 6 was verified on a disposable ledger: migrations 5 and 6 add poison and handler-step tables, and the ledger retained its active revision, recurring row, job IDs, admission replay, and in-flight retry's wire key.
+[Stasis 0.18.0](https://crates.io/crates/stasis-rs/0.18.0) replaces the Git pin, brings `rusqlite` 0.43, and keys recurring fires by the nominal slot rather than the scheduler wake time. The earlier v0.15.0 → v0.17.1 SQLite upgrade from schema 4 to 6 was verified on a disposable ledger: migrations 5 and 6 add poison and handler-step tables, and the ledger retained its active revision, recurring row, job IDs, admission replay, and in-flight retry's wire key.
 
 Before upgrading, **quiesce every old scheduler, worker, and ingress process** using the ledger and take a consistent offline SQLite backup. Reconcile any retained legacy recurring leases and ambiguous pending slots before resuming scheduling. Review durable roots and delivery evidence against the retained schedule and destination records: a lease alone cannot tell you whether the old scheduler published the root, and lease expiry is not permission to replay. If you cannot resolve a slot, keep the affected schedule stopped. Dispositor preserves `last_run_at`, the lease markers and the ambiguous due slot through projection, disable and re-enable; once due with an expired legacy lease, Stasis reports an unresolved lease instead of inserting a replacement root. Do not clear leases blindly, rewrite old identities, or replay deliveries solely because a scheduler error was reported.
 
-The candidate makes **new** SQLite materialization atomic; it does not repair historical partial or duplicate occurrences, undo past effects, or provide exactly-once remote delivery. Downgrade is unverified. Keep the pre-upgrade backup and plan how to reconcile any post-upgrade effects before restoring it; do not run the old binary against the upgraded ledger as a rollback procedure.
+The release makes **new** SQLite materialization atomic; it does not repair historical partial or duplicate occurrences, undo past effects, or provide exactly-once remote delivery. Downgrade is unverified. Keep the pre-upgrade backup and plan how to reconcile any post-upgrade effects before restoring it; do not run the old binary against the upgraded ledger as a rollback procedure.

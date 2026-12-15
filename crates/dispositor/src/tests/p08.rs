@@ -146,6 +146,27 @@ async fn p08_live_and_historical_windows_are_bound_and_resumable() {
     }
     assert_eq!(sdk.inspect().await.unwrap().active[0].2, old.revision().0);
     clock.set("2026-03-08T23:59:30Z");
+    let session = sdk.engine.rt.job_store.session();
+    session
+        .execute(
+            "CREATE TRIGGER fail_date_cadence BEFORE UPDATE OF next_run_at ON runtime_recurring
+         BEGIN SELECT RAISE(ABORT, 'injected date cadence write failure'); END",
+            [],
+        )
+        .unwrap();
+    assert!(sdk.tick().await.is_err());
+    assert!(sdk.inspect().await.unwrap().jobs.is_empty());
+    assert_eq!(
+        session
+            .query_opt("SELECT count(*) FROM dispositor_date_anchor", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+        Some(0)
+    );
+    session
+        .execute("DROP TRIGGER fail_date_cadence", [])
+        .unwrap();
     assert_eq!(sdk.tick().await.unwrap(), 1);
     let before = sdk.inspect().await.unwrap();
     let live = &before.jobs[0].id;

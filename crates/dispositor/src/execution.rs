@@ -151,9 +151,10 @@ pub(crate) struct Record {
 fn compiled_page_id(revision: &str, run: &str, page: u32) -> String {
     key(&["compiled-page", revision, run, &page.to_string()])
 }
-// Stasis 0.17.1 store_runtime::materialize_recurring. `scheduled_at`
-// is mutable under deferral/retry; the occurrence's enqueue key is not.
+// Retained pre-0.18 jobs encode materialization time in their identity.
+// For new jobs the key holds the nominal slot, so prefer the enqueue anchor.
 fn creation_time(
+    engine: &Engine,
     revision: &str,
     job: &stasis::domain::runtime::job::Job,
 ) -> JobResult<chrono::DateTime<chrono::Utc>> {
@@ -170,6 +171,12 @@ fn creation_time(
     if suffix != seconds.to_string() {
         return Err(invalid());
     }
+    let anchor_ns: Option<i64> = engine.rt.job_store.session().query_opt(
+        "SELECT materialized_ns FROM dispositor_date_anchor WHERE job_id=?1",
+        [&job.id],
+        |row| row.get(0),
+    )?;
+    let seconds = anchor_ns.map_or(seconds, |ns| ns.div_euclid(1_000_000_000));
     chrono::DateTime::from_timestamp_secs(seconds).ok_or_else(invalid)
 }
 fn fatal(s: &str) -> JobConsumeError {
@@ -445,7 +452,7 @@ impl Engine {
                             .await?
                             .ok_or_else(|| fatal("missing date-window occurrence"))?;
                         policy
-                            .lookback(creation_time(&revision, &job)?)
+                            .lookback(creation_time(engine, &revision, &job)?)
                             .map_err(fatal)?
                     }
                 };

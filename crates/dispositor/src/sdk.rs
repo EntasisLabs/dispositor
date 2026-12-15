@@ -282,6 +282,30 @@ impl Sdk {
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_retirement(revision TEXT PRIMARY KEY,pending INTEGER NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_schedule_cutover(revision TEXT PRIMARY KEY, activated_ms INTEGER NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_resume_fence(revision TEXT NOT NULL,job_id TEXT NOT NULL,incarnation INTEGER NOT NULL,PRIMARY KEY(revision,job_id,incarnation))",[])?;
+        // Stasis 0.18 keys recurring jobs by nominal slot. Capture the initial
+        // scheduled_at (zero jitter) in the same transaction as a live date
+        // root's insertion, before any retry or deferral can change it.
+        session.with_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS dispositor_date_anchor(
+                    job_id TEXT PRIMARY KEY REFERENCES runtime_job(job_id) ON DELETE CASCADE,
+                    materialized_ns INTEGER NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS dispositor_capture_date_anchor AFTER INSERT ON runtime_job
+                WHEN json_extract(NEW.payload,'$.job_type')='dispositor.work'
+                  AND json_extract(NEW.payload,'$.correlation_id') GLOB 'dispositor:sha256:*'
+                  AND json_extract(NEW.payload,'$.causation_id')=json_extract(NEW.payload,'$.correlation_id')
+                  AND CASE WHEN json_valid(json_extract(NEW.payload,'$.payload_ref')) THEN
+                    json_extract(json_extract(NEW.payload,'$.payload_ref'),'$.payload.kind')='date_start'
+                    AND json_extract(json_extract(NEW.payload,'$.payload_ref'),'$.payload.window') IS NULL
+                  END
+                BEGIN
+                    INSERT INTO dispositor_date_anchor(job_id,materialized_ns)
+                    VALUES (NEW.job_id,NEW.scheduled_at);
+                END;",
+            )
+            .map_err(|_| error("initialize date-window anchor capture failed"))
+        })?;
         let http = || {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
