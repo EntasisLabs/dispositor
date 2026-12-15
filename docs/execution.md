@@ -132,8 +132,10 @@ and observes two accepted requests for one logical delivery key.
 - Default intake high-watermark is 10,000 pending jobs, enforced for webhook/manual
   poll intake and scheduler ticks. It is **not** a strict total job cap: already
   admitted records may expand into at most 16 delivery children, and concurrent
-  bounded page handoffs can overshoot the high-watermark. Page backpressure defers
-  via Stasis without spending retry attempts. This slice does not claim tenant
+  bounded page handoffs can overshoot the high-watermark. Page backpressure
+  budgets against downstream work only: queued poll roots and continuations
+  still count against intake, but cannot block one another from expanding.
+  Deferral uses Stasis without spending retry attempts. This slice does not claim tenant
   fair queuing or cross-process admission reservations.
 - Each page is at most 100 records (below Stasis's 128 staged-effects limit), each
   run at most 100 pages, and each record at most 16 destinations. Default HTTP/body

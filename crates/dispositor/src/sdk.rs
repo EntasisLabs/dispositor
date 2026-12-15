@@ -12,10 +12,7 @@ use stasis::{
     application::runtime::{sqlite_runtime::SqliteRuntime, typed_job::encode_typed_payload},
     domain::{
         errors::{Result, StasisError},
-        runtime::{
-            job::{JobState, NewJob},
-            recurring::RecurringDefinition,
-        },
+        runtime::{job::NewJob, recurring::RecurringDefinition},
     },
     ports::outbound::runtime::{job_store::JobStore, recurring_store::RecurringStore},
 };
@@ -371,6 +368,8 @@ impl Sdk {
     }
 
     /// The same binding gate, using the existing single-docket host semantics.
+    /// Success marks the registry commit, not schedule projection. Hosts
+    /// should install the listener and independently reconcile schedules.
     pub async fn activate_single_keryx_receiver(
         &self,
         candidate: &ReceiverCandidate,
@@ -474,8 +473,9 @@ impl Sdk {
         let modules = self
             .verify_receiver_transform(candidate.plan().docket().transform.resolved())
             .await?;
+        // The registry commit is the activation boundary. The host can now
+        // install the verified listener, even if schedule projection is down.
         self.retain_active(candidate.plan(), exclusive)?;
-        self.reconcile().await?;
         Ok(candidate.describe(modules))
     }
 
@@ -615,8 +615,8 @@ impl Sdk {
                 .await?;
         } else {
             self.validate_activation(&plan).await?;
+            self.reconcile().await?;
         }
-        self.reconcile().await?;
         Ok(plan)
     }
     pub(crate) async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
@@ -681,14 +681,27 @@ impl Sdk {
             Err(error("missing exact transform revision"))
         }
     }
-    pub fn active(&self, tenant: &str, integration: &str) -> Result<IntegrationPlan> {
-        let revision: Option<String> = self.engine.rt.job_store.session().query_opt(
+    fn active_revision(&self, tenant: &str, integration: &str) -> Result<Option<String>> {
+        self.engine.rt.job_store.session().query_opt(
             "SELECT revision FROM dispositor_active WHERE tenant=?1 AND integration=?2",
             [tenant, integration],
             |r| r.get(0),
-        )?;
-        self.engine
-            .plan(&revision.ok_or_else(|| error("integration inactive"))?)
+        )
+    }
+
+    /// Check the durable revision fence without loading a plan. `Ok(false)`
+    /// confirms retirement; an error means the registry could not be checked.
+    pub fn is_active_revision(&self, plan: &IntegrationPlan) -> Result<bool> {
+        let d = plan.docket();
+        Ok(self.active_revision(&d.tenant, &d.integration)?.as_ref() == Some(&plan.revision().0))
+    }
+
+    pub fn active(&self, tenant: &str, integration: &str) -> Result<IntegrationPlan> {
+        self.engine.plan(
+            &self
+                .active_revision(tenant, integration)?
+                .ok_or_else(|| error("integration inactive"))?,
+        )
     }
     /// Stops intake and future schedules, without canceling any queued revision.
     pub async fn remove(&self, tenant: &str, integration: &str) -> Result<()> {
@@ -772,12 +785,19 @@ impl Sdk {
         }
         Ok(())
     }
+    /// Repair schedule projection without materializing any occurrences. A
+    /// receiver-only host uses this to disable schedules displaced by cutover.
+    pub async fn reconcile_schedules(&self) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        self.reconcile().await
+    }
+
     /// Stasis owns cron materialization, recovery, leases and backoff.
     pub async fn tick(&self) -> Result<usize> {
         let _guard = self.intake.lock().await;
         self.engine.reconcile_cancellations().await?;
         self.reconcile().await?;
-        if self.engine.pending().await? >= self.engine.options.max_pending {
+        if self.engine.pending_intake()? >= self.engine.options.max_pending {
             return Ok(0);
         }
         self.engine.rt.materialize_recurring_now("dispositor").await
@@ -885,11 +905,10 @@ impl Sdk {
         let _guard = tokio::time::timeout_at(deadline, self.intake.lock())
             .await
             .map_err(|_| Rejected::Deadline)?;
-        let d = authorized.docket();
-        let active = self
-            .active(&d.tenant, &d.integration)
-            .map_err(|_| Rejected::Inactive)?;
-        if active.revision() != authorized.revision() {
+        if !self
+            .is_active_revision(authorized)
+            .map_err(|_| Rejected::Uncertain)?
+        {
             return Err(Rejected::Inactive);
         }
         self.validate_webhook(event_key, record_id, &payload)
@@ -897,7 +916,7 @@ impl Sdk {
         if tokio::time::Instant::now() >= deadline {
             return Err(Rejected::Deadline);
         }
-        self.submit_record(&active, event_key, record_id, payload, Some(deadline))
+        self.submit_record(authorized, event_key, record_id, payload, Some(deadline))
             .await
             .map_err(|e| match e {
                 AdmissionFailure::Capacity => Rejected::Capacity,
@@ -987,7 +1006,7 @@ impl Sdk {
             }
             Ok((
                 None,
-                self.engine.pending().await? >= self.engine.options.max_pending,
+                self.engine.pending_intake()? >= self.engine.options.max_pending,
             ))
         };
         let (existing, full) = match deadline {
@@ -1062,12 +1081,32 @@ impl Engine {
         }
         Ok(plan)
     }
-    pub(crate) async fn pending(&self) -> Result<usize> {
-        let mut n = 0;
-        for state in [JobState::Enqueued, JobState::Running, JobState::Leased] {
-            n += self.rt.job_store.list_by_state(state).await?.len();
-        }
-        Ok(n)
+    pub(crate) fn pending_intake(&self) -> Result<usize> {
+        self.pending(false)
+    }
+
+    pub(crate) fn pending_downstream(&self) -> Result<usize> {
+        self.pending(true)
+    }
+
+    fn pending(&self, downstream_only: bool) -> Result<usize> {
+        // Count in a single SQLite snapshot: workers can move jobs between
+        // these states concurrently. Use the same retained row/envelope format
+        // as the retirement selector, so existing ledgers need no backfill.
+        let count: i64 = self
+            .rt
+            .job_store
+            .session()
+            .query_opt(
+                "SELECT COUNT(*) FROM runtime_job WHERE state IN ('Enqueued','Leased','Running')
+             AND (NOT ?1 OR NOT COALESCE(json_extract(payload,'$.job_type')='dispositor.work'
+             AND json_extract(json_extract(payload,'$.payload_ref'),'$.payload.kind')
+                 IN ('page','date_start','matrix_start'), 0))",
+                [downstream_only],
+                |row| row.get(0),
+            )?
+            .unwrap_or_default();
+        Ok(count as usize)
     }
 }
 

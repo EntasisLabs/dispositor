@@ -281,7 +281,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let listener = tokio::net::TcpListener::bind(address).await?;
             let management = listener.local_addr()?;
             let mut desired = None;
-            let (sdk, mut previous, mut ingress) = if desired_mode {
+            let (sdk, previous, mut ingress) = if desired_mode {
                 let sdk = open(db, concurrency, false)?;
                 sdk.install_native_egress(Arc::new(p10::Egress::default()))?;
                 let mut host = p11::Host::default();
@@ -300,7 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (sdk, previous, None)
             } else if poller_mode {
                 let backend = Arc::new(grapheme_backend(true)?);
-                let sdk = p01::start_poller(
+                let (sdk, accepted) = p01::start_poller(
                     db,
                     Options {
                         concurrency,
@@ -311,7 +311,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matrix_mode,
                 )
                 .await?;
-                (sdk, input.ok(), None)
+                (sdk, input.ok().filter(|_| accepted), None)
             } else if keryx_mode {
                 let mut options = Options {
                     concurrency,
@@ -325,8 +325,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or("DISPOSITOR_RECEIVER_MAX_PENDING must be in 1..=10000")?;
                 }
                 let backend = Arc::new(grapheme_backend(true)?);
-                let (sdk, ingress) = p01::start(db, options, &input, backend).await?;
-                (sdk, input.ok(), ingress)
+                let (sdk, ingress, accepted) = p01::start(db, options, &input, backend).await?;
+                (sdk, input.ok().filter(|_| accepted), ingress)
             } else {
                 if input
                     .as_ref()
@@ -342,8 +342,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 return Err(rejected);
                             }
                             eprintln!("startup docket rejected; resumed verified active revision");
+                            None
+                        } else {
+                            Some(yaml.clone())
                         }
-                        Some(yaml.clone())
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         sdk.clear_active().await?;
@@ -356,7 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let watch_sdk = sdk.clone();
             let (watch_stop, mut shutdown) = tokio::sync::watch::channel(());
             let watcher = tokio::spawn(async move {
-                let mut last_rejection = None;
+                let mut reload = p01::Reload::new(previous);
                 loop {
                     tokio::select! {
                         biased;
@@ -364,105 +366,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                     }
                     if let Some(host) = desired.as_mut() {
-                        match read_candidate(&file) {
-                            Ok(text) if previous.as_ref() != Some(&text) => {
-                                match host.apply(&watch_sdk, &text, management).await {
-                                    Ok(()) => {
-                                        previous = Some(text);
-                                        last_rejection = None;
-                                        eprintln!("activated desired docket set");
-                                    }
-                                    Err(error) => {
-                                        let message = error.to_string();
-                                        if last_rejection.as_ref() != Some(&message) {
-                                            eprintln!("desired candidate rejected: {message}");
-                                            last_rejection = Some(message);
-                                        }
-                                    }
-                                }
-                            }
-                            // Absence is not authorization to remove all dockets.
-                            Err(_) if last_rejection.as_deref() != Some("unreadable") => {
-                                eprintln!("desired candidate unavailable; retaining committed set");
-                                last_rejection = Some("unreadable".into());
-                            }
-                            _ => {}
-                        }
+                        host.reconcile_ingress(&watch_sdk).await;
+                    }
+                    if ingress.as_ref().is_some_and(p10::Ingress::finished) {
+                        ingress = ingress
+                            .take()
+                            .expect("finished ingress")
+                            .recover(&watch_sdk)
+                            .await;
+                    }
+                    let input = read_candidate(&file);
+                    if !reload.due(input.as_ref().ok().map(String::as_str)) {
                         continue;
                     }
-                    match read_candidate(&file) {
-                        Ok(text) if previous.as_ref() != Some(&text) => {
-                            if keryx_mode {
-                                match p01::ready_candidate(&text) {
-                                    Ok(candidate) => {
-                                        match p10::prepare(candidate.plan(), ingress.as_ref()).await
-                                        {
-                                            Ok(socket) => match watch_sdk
-                                                .activate_single_keryx_receiver(&candidate)
-                                                .await
-                                            {
-                                                Ok(verified) => {
-                                                    if !ingress.as_ref().is_some_and(|old| {
-                                                        old.matches(candidate.plan())
-                                                    }) {
-                                                        // Activation changes the durable fence before draining the old session.
-                                                        if let Some(old) = ingress.take() {
-                                                            old.stop().await;
-                                                        }
-                                                        ingress = p10::Ingress::start(
-                                                            watch_sdk.clone(),
-                                                            candidate.plan().clone(),
-                                                            socket,
-                                                        );
-                                                    }
-                                                    eprintln!(
-                                                        "activated {}",
-                                                        verified.plan_revision
-                                                    );
-                                                }
-                                                Err(e) => eprintln!(
-                                                    "receiver candidate activation failed: {e}"
-                                                ),
-                                            },
-                                            Err(e) => eprintln!("receiver candidate rejected: {e}"),
-                                        }
-                                    }
-                                    Err(e) => eprintln!("receiver candidate rejected: {e}"),
-                                }
-                                previous = Some(text);
-                                continue;
-                            }
-                            if poller_mode {
-                                match p01::poller(&text, matrix_mode) {
-                                    Ok(candidate) => match candidate.activate(&watch_sdk).await {
-                                        Ok(()) => eprintln!("activated compiled poller candidate"),
-                                        Err(e) => {
-                                            eprintln!("poller candidate activation failed: {e}")
-                                        }
-                                    },
-                                    Err(e) => eprintln!("poller candidate rejected: {e}"),
-                                }
-                                previous = Some(text);
-                                continue;
-                            }
-                            match activate_docket(&watch_sdk, &text).await {
-                                Ok(revision) => eprintln!("activated {revision}"),
-                                Err(_) => eprintln!(
-                                    "reload rejected or schedule reconciliation failed; inspect active revision"
-                                ),
-                            }
-                            previous = Some(text);
-                        }
+                    let text = match input {
+                        Ok(text) => text,
                         Err(e)
-                            if !keryx_mode
-                                && e.kind() == io::ErrorKind::NotFound
-                                && previous.is_some()
-                                && watch_sdk.clear_active().await.is_ok() =>
+                            if !desired_mode
+                                && !keryx_mode
+                                && reload.has_applied()
+                                && e.kind() == io::ErrorKind::NotFound =>
                         {
-                            previous = None;
-                            eprintln!("docket removed; existing work drains");
+                            if watch_sdk.clear_active().await.is_ok() {
+                                if let Some(old) = ingress.take() {
+                                    old.stop().await;
+                                }
+                                reload.applied(None);
+                                eprintln!("docket removed; existing work drains");
+                            } else {
+                                reload.rejected("could not remove active docket".into());
+                            }
+                            continue;
                         }
-                        _ => {}
+                        Err(_) => {
+                            reload.rejected(
+                                "candidate unavailable; retaining committed state".into(),
+                            );
+                            continue;
+                        }
+                    };
+                    let applied = if let Some(host) = desired.as_mut() {
+                        host.apply(&watch_sdk, &text, management)
+                            .await
+                            .map(|()| "activated desired docket set".to_owned())
+                            .map_err(|e| format!("desired candidate rejected: {e}"))
+                    } else if keryx_mode {
+                        p01::replace_receiver(&watch_sdk, &text, &mut ingress)
+                            .await
+                            .map(|revision| format!("activated {revision}"))
+                            .map_err(|e| format!("receiver candidate rejected: {e}"))
+                    } else if poller_mode {
+                        async { p01::poller(&text, matrix_mode)?.activate(&watch_sdk).await }
+                            .await
+                            .map(|()| "activated compiled poller candidate".to_owned())
+                            .map_err(|e| format!("poller candidate rejected: {e}"))
+                    } else {
+                        activate_docket(&watch_sdk, &text).await.map(|revision| format!("activated {revision}"))
+                            .map_err(|_| "reload rejected or schedule reconciliation failed; inspect active revision".into())
+                    };
+                    match applied {
+                        Ok(message) => {
+                            eprintln!("{message}");
+                            reload.applied(Some(text));
+                        }
+                        Err(message) => reload.rejected(message),
                     }
                 }
                 if let Some(host) = desired {
@@ -496,15 +463,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }));
             }
             let scheduler_sdk = sdk.clone();
-            let scheduler = (!keryx_mode).then(|| {
-                tokio::spawn(async move {
-                    loop {
-                        if scheduler_sdk.tick().await.is_err() {
-                            eprintln!("schedule reconciliation failed");
+            let scheduler = tokio::spawn(async move {
+                let interval = Duration::from_millis(if keryx_mode { 500 } else { 100 });
+                let mut delay = interval;
+                let mut degraded = false;
+                loop {
+                    let result = if keryx_mode {
+                        scheduler_sdk.reconcile_schedules().await
+                    } else {
+                        scheduler_sdk.tick().await.map(|_| ())
+                    };
+                    if result.is_err() {
+                        if !degraded {
+                            eprintln!("schedule reconciliation failed; retrying");
                         }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        degraded = true;
+                        delay = (delay * 2).min(Duration::from_secs(8));
+                    } else {
+                        if degraded {
+                            eprintln!("schedule reconciliation recovered");
+                        }
+                        degraded = false;
+                        delay = interval;
                     }
-                })
+                    tokio::time::sleep(delay).await;
+                }
             });
             let app = if keryx_mode || desired_mode {
                 p03::router(sdk)
@@ -528,9 +511,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             signal.abort();
             let _ = signal.await;
             let _ = watcher.await;
-            if let Some(scheduler) = scheduler {
-                scheduler.abort();
-            }
+            scheduler.abort();
             // Do not cancel active jobs at shutdown. Let bounded HTTP/native fixture
             // calls finish; forcibly terminating the process relies on Stasis leases.
             let _ = stop_tx.send(true);

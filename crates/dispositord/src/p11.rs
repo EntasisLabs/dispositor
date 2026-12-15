@@ -115,7 +115,11 @@ impl Host {
             {
                 return Err(io::Error::other("candidate has colliding TCP listeners"));
             }
-            if self.listeners.contains_key(&plan.revision().0) {
+            if self
+                .listeners
+                .get(&plan.revision().0)
+                .is_some_and(|live| live.matches(plan))
+            {
                 prepared.push((plan.clone(), None));
                 continue;
             }
@@ -131,7 +135,15 @@ impl Host {
         let mut incoming = HashMap::new();
         let mut start = Vec::new();
         for (plan, socket) in prepared {
-            if let Some(live) = self.listeners.remove(&plan.revision().0) {
+            if self
+                .listeners
+                .get(&plan.revision().0)
+                .is_some_and(|live| live.matches(&plan))
+            {
+                let live = self
+                    .listeners
+                    .remove(&plan.revision().0)
+                    .expect("checked ingress");
                 incoming.insert(plan.revision().0.clone(), live);
             } else {
                 start.push((plan, socket));
@@ -177,6 +189,21 @@ impl Host {
         sdk.resume_desired().await.map_err(io::Error::other)?;
         self.install(sdk, prepared).await;
         Ok(())
+    }
+
+    pub(super) async fn reconcile_ingress(&mut self, sdk: &Sdk) {
+        let finished: Vec<_> = self
+            .listeners
+            .iter()
+            .filter(|(_, ingress)| ingress.finished())
+            .map(|(revision, _)| revision.clone())
+            .collect();
+        for revision in finished {
+            let ingress = self.listeners.remove(&revision).expect("known ingress");
+            if let Some(ingress) = ingress.recover(sdk).await {
+                self.listeners.insert(revision, ingress);
+            }
+        }
     }
 
     pub(super) async fn stop(mut self) {

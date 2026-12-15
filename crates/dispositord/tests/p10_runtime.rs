@@ -737,3 +737,179 @@ async fn p11_desired_native_and_http_cutover_rejection_and_restart() {
     assert_eq!(receive_http(&restarted, "three", "rollback").await, 404);
     eventual(async || mllp("rollback").await).await;
 }
+
+async fn admit_mllp(addr: SocketAddr, control: &str) -> bool {
+    let Ok(mut socket) = TcpStream::connect(addr).await else {
+        return false;
+    };
+    if socket
+        .write_all(&frame(&MESSAGE.replace("original", control)))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    read_frame(&mut socket)
+        .await
+        .is_some_and(|ack| ack.contains(&format!("MSA|AA|{control}")))
+}
+
+#[tokio::test]
+async fn dedicated_receiver_retries_occupied_port_after_startup_fallback() {
+    let fixture = Fixture::new();
+    let a = free();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = occupied.local_addr().unwrap();
+    let dest = target("sink", "tcp", "mllp", free());
+    let declaration = |addr| {
+        receiver(
+            "tcp",
+            "mllp",
+            addr,
+            ", peer_ip: 127.0.0.1, peer_id: fixture-peer",
+        )
+    };
+    fixture.write(&declaration(a), &dest);
+    let (host, _) = fixture.start(fixture.run()).await;
+    eventual(async || admit_mllp(a, "before").await.then_some(())).await;
+    let sdk = fixture.ledger();
+    let old = sdk.inspect().await.unwrap().active[0].2.clone();
+    drop(host);
+    fixture.write(&declaration(b), &dest);
+    let (_host, _) = fixture.start(fixture.run()).await;
+    assert_eq!(sdk.inspect().await.unwrap().active[0].2, old);
+    assert!(admit_mllp(a, "fallback").await);
+    drop(occupied);
+    eventual(async || admit_mllp(b, "replacement").await.then_some(())).await;
+    assert_ne!(sdk.inspect().await.unwrap().active[0].2, old);
+    assert!(!admit_mllp(a, "stale").await);
+}
+
+#[tokio::test]
+async fn committed_receiver_accepts_during_schedule_failure_and_recovers_without_edit() {
+    let fixture = Fixture::new();
+    let a = free();
+    let b = free();
+    let dest = target("sink", "tcp", "mllp", free());
+    let declaration = |addr| {
+        receiver(
+            "tcp",
+            "mllp",
+            addr,
+            ", peer_ip: 127.0.0.1, peer_id: fixture-peer",
+        )
+    };
+    fixture.write(&declaration(a), &dest);
+    let (_host, _) = fixture.start(fixture.run()).await;
+    assert!(admit_mllp(a, "before").await);
+    let sdk = fixture.ledger();
+    let old = sdk.inspect().await.unwrap().active[0].2.clone();
+    let db = rusqlite::Connection::open(fixture.dir.path().join("db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    // Only Stasis schedule projection reads this table; registry and durable
+    // receiver admission still commit normally.
+    db.execute_batch("ALTER TABLE runtime_recurring RENAME TO unavailable_recurring")
+        .unwrap();
+    fixture.write(&declaration(b), &dest);
+    eventual(async || admit_mllp(b, "after-cutover").await.then_some(())).await;
+    assert_ne!(sdk.inspect().await.unwrap().active[0].2, old);
+    assert!(!admit_mllp(a, "stale").await);
+    let log = fixture.dir.path().join("host.log");
+    eventual(async || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("schedule reconciliation failed")
+            .then_some(())
+    })
+    .await;
+    db.execute_batch("ALTER TABLE unavailable_recurring RENAME TO runtime_recurring")
+        .unwrap();
+    eventual(async || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("schedule reconciliation recovered")
+            .then_some(())
+    })
+    .await;
+    assert!(admit_mllp(b, "after-recovery").await);
+}
+
+#[tokio::test]
+async fn dedicated_poller_retries_missing_bundle_after_startup_fallback() {
+    let fixture = Fixture::new();
+    let p = fixture.dir.path();
+    // Publish a second valid bundle with the same contract but different WASM
+    // bytes, so hiding its manifest does not affect the retained declaration.
+    let mut wasm = fs::read(p.join("fixture.wasm")).unwrap();
+    wasm.extend_from_slice(&[0, 2, 1, b'x']); // valid custom section named "x"
+    fs::write(p.join("candidate.wasm"), wasm).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dispositor-grapheme/fixtures/normalize-a.gr");
+    let published = fixture
+        .cli()
+        .arg("bundle-publish")
+        .arg(p.join("bundles"))
+        .arg(source)
+        .args(["Normalize", "core", "echo"])
+        .arg(p.join("candidate.wasm"))
+        .output()
+        .unwrap();
+    assert!(
+        published.status.success(),
+        "{}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+    let reference: Value = serde_json::from_slice(&published.stdout).unwrap();
+    let mut grants: Value =
+        serde_json::from_slice(&fs::read(p.join("policy.json")).unwrap()).unwrap();
+    grants[reference["module_digest"].as_str().unwrap()] = json!(["core.echo"]);
+    fs::write(p.join("policy.json"), grants.to_string()).unwrap();
+    let package = p.join("poller.json");
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let yaml = format!(
+        "name: sample\nversion: 1.0.0\ntype: poller\nplugin_location: inert.dll\nscheduler:\n  cron_expression: '0 0 1 1 *'\n  server: {{name: fixture, address: 'http://{addr}/source'}}\nforwarding:\n  destinations:\n    - {{name: sink, type: http, url: 'http://{addr}/sink'}}\n"
+    );
+    let write = |binding: &Value| {
+        fs::write(
+            &package,
+            json!({"docket_yaml":yaml,"binding":binding}).to_string(),
+        )
+        .unwrap()
+    };
+    let run = || {
+        let mut cmd = fixture.cli();
+        cmd.arg("run-keryx-poller")
+            .arg(&package)
+            .arg(p.join("db"))
+            .args(["127.0.0.1:0", "1"]);
+        cmd
+    };
+    write(&fixture.binding);
+    let (host, _) = fixture.start(run()).await;
+    let ledger = fixture.ledger();
+    let old = ledger.inspect().await.unwrap().active[0].2.clone();
+    drop(host);
+    let mut binding = fixture.binding.clone();
+    let digest = reference["artifact_digest"].as_str().unwrap();
+    assert_ne!(binding["bundle_digest"], digest);
+    binding["bundle_digest"] = json!(digest);
+    let manifest = p
+        .join("bundles/blobs")
+        .join(digest.strip_prefix("sha256:").unwrap());
+    let missing = p.join("unavailable-manifest");
+    fs::rename(&manifest, &missing).unwrap();
+    write(&binding);
+    let (_host, _) = fixture.start(run()).await;
+    assert_eq!(ledger.inspect().await.unwrap().active[0].2, old);
+    let log = p.join("host.log");
+    eventual(async || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("poller candidate rejected:")
+            .then_some(())
+    })
+    .await;
+    fs::rename(&missing, &manifest).unwrap();
+    eventual(async || (ledger.inspect().await.ok()?.active.first()?.2 != old).then_some(())).await;
+}

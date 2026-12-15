@@ -550,7 +550,12 @@ impl Engine {
                     })
                     .transpose()
                     .map_err(fatal)?;
-                if engine.pending().await? + poll.max_records_per_page + 1
+                // Poll control jobs cannot drain until a page is allowed to
+                // expand. They count against intake, not against the downstream
+                // budget. Records/enrichment/deliveries can drain on their own.
+                if engine
+                    .pending_downstream()?
+                    .saturating_add(poll.max_records_per_page)
                     > engine.options.max_pending
                 {
                     return Err(JobConsumeError::Deferred {
