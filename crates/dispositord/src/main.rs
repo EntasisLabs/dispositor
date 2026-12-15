@@ -134,12 +134,12 @@ fn router(sdk: Sdk) -> Router {
         .with_state(sdk)
 }
 
-async fn activate_docket(sdk: &Sdk, yaml: &str) -> Result<String, Box<dyn std::error::Error>> {
+async fn commit_docket(sdk: &Sdk, yaml: &str) -> Result<String, Box<dyn std::error::Error>> {
     if keryx::is_keryx_document(yaml) {
         return Err(keryx::UNSUPPORTED_M1.into());
     }
     let plan = compile_yaml(yaml).map_err(io::Error::other)?;
-    sdk.activate_single(&plan).await?;
+    sdk.commit_single(&plan).await?;
     Ok(plan.revision().0.clone())
 }
 fn docket_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -337,8 +337,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let sdk = open(db, concurrency, args[1] == "run-native-fixture")?;
                 let previous = match &input {
                     Ok(yaml) => {
-                        if let Err(rejected) = activate_docket(&sdk, yaml).await {
-                            if sdk.resume_single().await.is_err() {
+                        if let Err(rejected) = commit_docket(&sdk, yaml).await {
+                            if sdk.verify_retained_single().await.is_err() {
                                 return Err(rejected);
                             }
                             eprintln!("startup docket rejected; resumed verified active revision");
@@ -348,7 +348,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        sdk.clear_active().await?;
+                        sdk.commit_clear_active().await?;
                         None
                     }
                     Err(e) => return Err(io::Error::new(e.kind(), e.to_string()).into()),
@@ -387,7 +387,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 && reload.has_applied()
                                 && e.kind() == io::ErrorKind::NotFound =>
                         {
-                            if watch_sdk.clear_active().await.is_ok() {
+                            if watch_sdk.commit_clear_active().await.is_ok() {
                                 if let Some(old) = ingress.take() {
                                     old.stop().await;
                                 }
@@ -416,13 +416,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|revision| format!("activated {revision}"))
                             .map_err(|e| format!("receiver candidate rejected: {e}"))
                     } else if poller_mode {
-                        async { p01::poller(&text, matrix_mode)?.activate(&watch_sdk).await }
+                        async { p01::poller(&text, matrix_mode)?.commit(&watch_sdk).await }
                             .await
                             .map(|()| "activated compiled poller candidate".to_owned())
                             .map_err(|e| format!("poller candidate rejected: {e}"))
                     } else {
-                        activate_docket(&watch_sdk, &text).await.map(|revision| format!("activated {revision}"))
-                            .map_err(|_| "reload rejected or schedule reconciliation failed; inspect active revision".into())
+                        commit_docket(&watch_sdk, &text)
+                            .await
+                            .map(|revision| format!("activated {revision}"))
+                            .map_err(|_| "reload rejected; retaining committed docket".into())
                     };
                     match applied {
                         Ok(message) => {

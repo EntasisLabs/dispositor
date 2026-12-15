@@ -147,10 +147,10 @@ impl PollerCandidate {
         }
     }
 
-    pub(super) async fn activate(&self, sdk: &Sdk) -> io::Result<()> {
+    pub(super) async fn commit(&self, sdk: &Sdk) -> io::Result<()> {
         match self {
-            Self::Single(plan) => sdk.activate_keryx_poller(plan, true).await,
-            Self::Matrix(matrix) => sdk.activate_keryx_matrix(matrix).await,
+            Self::Single(plan) => sdk.commit_single_keryx_poller(plan).await,
+            Self::Matrix(matrix) => sdk.commit_keryx_matrix(matrix).await,
         }
         .map_err(io::Error::other)
     }
@@ -214,18 +214,18 @@ pub(super) async fn start_poller(
         .as_ref()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     {
-        sdk.clear_active().await?;
+        sdk.commit_clear_active().await?;
         return Ok((sdk, false));
     }
     let result = match proposed {
-        Ok(candidate) => candidate.activate(&sdk).await,
+        Ok(candidate) => candidate.commit(&sdk).await,
         Err(e) => Err(e),
     };
     if let Err(rejected) = result {
         if matrix_mode {
-            sdk.resume_keryx_matrix().await
+            sdk.verify_retained_keryx_matrix().await
         } else {
-            sdk.resume_single_keryx_poller().await
+            sdk.verify_retained_keryx_poller().await
         }
         .map_err(|_| rejected)?;
         eprintln!("poller candidate rejected; resumed verified active revision");
@@ -235,7 +235,8 @@ pub(super) async fn start_poller(
 }
 
 /// An unapplied declaration is retried without rewriting it. Changes bypass
-/// backoff; reversion to the last applied declaration requires no activation.
+/// backoff; only a durable registry cutover advances the applied declaration.
+/// A reversion to the last committed declaration requires no activation.
 pub(super) struct Reload {
     applied: Option<String>,
     observed: Option<String>,

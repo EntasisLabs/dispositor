@@ -62,6 +62,30 @@ fn plan(base: &str, timeout: u32) -> IntegrationPlan {
     .unwrap()
 }
 
+#[tokio::test]
+async fn sdk_poller_activation_and_resume_still_report_inline_projection_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = open(&db(&dir), Arc::new(ManualClock(EPOCH.into())));
+    let candidate = plan("http://127.0.0.1:1", 1);
+    let session = sdk.engine.rt.job_store.session();
+    session
+        .execute(
+            "CREATE TRIGGER fail_projection BEFORE INSERT ON runtime_recurring
+             BEGIN SELECT RAISE(ABORT, 'synthetic projection failure'); END;",
+            [],
+        )
+        .unwrap();
+    assert!(sdk.activate_keryx_poller(&candidate, true).await.is_err());
+    assert_eq!(
+        sdk.active_revisions().unwrap(),
+        [candidate.revision().0.clone()]
+    );
+    assert!(sdk.resume_single_keryx_poller().await.is_err());
+    sdk.verify_retained_keryx_poller().await.unwrap();
+    session.execute("DROP TRIGGER fail_projection", []).unwrap();
+    sdk.resume_single_keryx_poller().await.unwrap();
+}
+
 struct Source {
     calls: AtomicUsize,
     arrival: Notify,

@@ -78,6 +78,22 @@ pub struct Sdk {
     pub(crate) intake: Arc<Mutex<()>>,
     lanes: Arc<Semaphore>,
 }
+// The dedicated daemon has its own repair loop. Existing SDK operations
+// still project inline under the same intake lock as the registry operation.
+enum ScheduleProjection {
+    Inline,
+    Deferred,
+}
+
+impl ScheduleProjection {
+    async fn finish(self, sdk: &Sdk) -> Result<()> {
+        match self {
+            Self::Inline => sdk.reconcile().await,
+            Self::Deferred => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReceiverAdmissionError {
     Inactive,
@@ -352,12 +368,20 @@ impl Sdk {
         Ok(plan)
     }
     pub async fn activate(&self, plan: &IntegrationPlan) -> Result<()> {
-        self.activate_inner(plan, false).await
+        self.activate_inner(plan, false, ScheduleProjection::Inline)
+            .await
     }
     /// Reconcile the only desired docket of a dedicated, single-docket host.
     /// Validation happens before the active set changes; old plans are retained.
     pub async fn activate_single(&self, plan: &IntegrationPlan) -> Result<()> {
-        self.activate_inner(plan, true).await
+        self.activate_inner(plan, true, ScheduleProjection::Inline)
+            .await
+    }
+    /// Validate and commit a dedicated plain docket without projecting schedules.
+    /// The host must run [`Self::tick`] or [`Self::reconcile_schedules`] separately.
+    pub async fn commit_single(&self, plan: &IntegrationPlan) -> Result<()> {
+        self.activate_inner(plan, true, ScheduleProjection::Deferred)
+            .await
     }
     /// Bind a compiled P01 receiver in an embedded SDK without touching other routes.
     pub async fn activate_keryx_receiver(
@@ -395,17 +419,43 @@ impl Sdk {
         plan: &IntegrationPlan,
         exclusive: bool,
     ) -> Result<()> {
+        self.activate_poller_inner(plan, exclusive, ScheduleProjection::Inline)
+            .await
+    }
+
+    /// Validate and commit a dedicated poller without projecting schedules.
+    /// The host must run [`Self::tick`] or [`Self::reconcile_schedules`] separately.
+    pub async fn commit_single_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
+        self.activate_poller_inner(plan, true, ScheduleProjection::Deferred)
+            .await
+    }
+
+    async fn activate_poller_inner(
+        &self,
+        plan: &IntegrationPlan,
+        exclusive: bool,
+        projection: ScheduleProjection,
+    ) -> Result<()> {
         let _guard = self.intake.lock().await;
         if plan.matrix_pair().is_some() {
             return Err(error("matrix pair requires whole-matrix activation"));
         }
         self.validate_keryx_poller(plan).await?;
         self.retain_active(plan, exclusive)?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     /// Resume a dedicated poller host after rejecting its startup candidate.
     pub async fn resume_single_keryx_poller(&self) -> Result<()> {
+        self.resume_poller_inner(ScheduleProjection::Inline).await
+    }
+
+    /// Revalidate the retained dedicated poller without projecting schedules.
+    pub async fn verify_retained_keryx_poller(&self) -> Result<()> {
+        self.resume_poller_inner(ScheduleProjection::Deferred).await
+    }
+
+    async fn resume_poller_inner(&self, projection: ScheduleProjection) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
@@ -417,7 +467,7 @@ impl Sdk {
             return Err(error("expected retained single poller"));
         }
         self.validate_keryx_poller(&plan).await?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     /// Atomically replace the desired set on a dedicated matrix host, only
@@ -426,15 +476,43 @@ impl Sdk {
         &self,
         candidate: &crate::contracts::keryx::MatrixCandidate,
     ) -> Result<()> {
+        self.activate_matrix_inner(candidate, ScheduleProjection::Inline)
+            .await
+    }
+
+    /// Validate and atomically commit a dedicated matrix without projecting schedules.
+    /// The host must run [`Self::tick`] or [`Self::reconcile_schedules`] separately.
+    pub async fn commit_keryx_matrix(
+        &self,
+        candidate: &crate::contracts::keryx::MatrixCandidate,
+    ) -> Result<()> {
+        self.activate_matrix_inner(candidate, ScheduleProjection::Deferred)
+            .await
+    }
+
+    async fn activate_matrix_inner(
+        &self,
+        candidate: &crate::contracts::keryx::MatrixCandidate,
+        projection: ScheduleProjection,
+    ) -> Result<()> {
         let _guard = self.intake.lock().await;
         for plan in candidate.plans() {
             self.validate_keryx_poller(plan).await?;
         }
         self.retain_set(candidate.plans(), true)?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     pub async fn resume_keryx_matrix(&self) -> Result<()> {
+        self.resume_matrix_inner(ScheduleProjection::Inline).await
+    }
+
+    /// Revalidate all retained dedicated matrix pairs without projecting schedules.
+    pub async fn verify_retained_keryx_matrix(&self) -> Result<()> {
+        self.resume_matrix_inner(ScheduleProjection::Deferred).await
+    }
+
+    async fn resume_matrix_inner(&self, projection: ScheduleProjection) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
@@ -448,7 +526,7 @@ impl Sdk {
             }
             self.validate_keryx_poller(&plan).await?;
         }
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     pub(crate) async fn validate_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
@@ -503,11 +581,16 @@ impl Sdk {
         .map_err(|_| error("binding: transform verification panicked"))?
     }
 
-    async fn activate_inner(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
+    async fn activate_inner(
+        &self,
+        plan: &IntegrationPlan,
+        exclusive: bool,
+        projection: ScheduleProjection,
+    ) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.validate_activation(plan).await?;
         self.retain_active(plan, exclusive)?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     fn retain_active(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
@@ -591,15 +674,29 @@ impl Sdk {
     /// Recover the last successfully activated docket after rejecting a startup
     /// declaration. Never resurrect a removed docket or infer a latest bundle.
     pub async fn resume_single(&self) -> Result<()> {
-        self.resume_single_inner(false).await.map(|_| ())
+        self.resume_single_inner(false, ScheduleProjection::Inline)
+            .await
+            .map(|_| ())
+    }
+
+    /// Revalidate the retained dedicated plain docket without projecting schedules.
+    pub async fn verify_retained_single(&self) -> Result<()> {
+        self.resume_single_inner(false, ScheduleProjection::Deferred)
+            .await
+            .map(|_| ())
     }
 
     /// Resume a dedicated P01 host after rejecting its startup candidate.
     pub async fn resume_single_keryx_receiver(&self) -> Result<IntegrationPlan> {
-        self.resume_single_inner(true).await
+        self.resume_single_inner(true, ScheduleProjection::Deferred)
+            .await
     }
 
-    async fn resume_single_inner(&self, keryx: bool) -> Result<IntegrationPlan> {
+    async fn resume_single_inner(
+        &self,
+        keryx: bool,
+        projection: ScheduleProjection,
+    ) -> Result<IntegrationPlan> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
@@ -615,8 +712,8 @@ impl Sdk {
                 .await?;
         } else {
             self.validate_activation(&plan).await?;
-            self.reconcile().await?;
         }
+        projection.finish(self).await?;
         Ok(plan)
     }
     pub(crate) async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
@@ -716,6 +813,16 @@ impl Sdk {
     /// Clear desired state for a dedicated single-docket host, including when
     /// the declaration was removed while the process was down. Work drains.
     pub async fn clear_active(&self) -> Result<()> {
+        self.clear_active_inner(ScheduleProjection::Inline).await
+    }
+
+    /// Commit an empty dedicated registry without projecting schedules. Work drains;
+    /// the host scheduler disables displaced schedules on its next successful pass.
+    pub async fn commit_clear_active(&self) -> Result<()> {
+        self.clear_active_inner(ScheduleProjection::Deferred).await
+    }
+
+    async fn clear_active_inner(&self, projection: ScheduleProjection) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         self.engine
@@ -723,7 +830,7 @@ impl Sdk {
             .job_store
             .session()
             .execute("DELETE FROM dispositor_active", [])?;
-        self.reconcile().await
+        projection.finish(self).await
     }
     pub(crate) fn active_revisions(&self) -> Result<Vec<String>> {
         self.engine.rt.job_store.session().query_map(
@@ -733,7 +840,7 @@ impl Sdk {
         )
     }
     // Desired configuration is durable separately from execution. Reconcile before
-    // every scheduler tick and after reload, repairing a crash between these writes.
+    // every scheduler tick, repairing a failure or crash after registry cutover.
     pub(crate) async fn reconcile(&self) -> Result<()> {
         let rows: Vec<(String, Option<i64>)> = self.engine.rt.job_store.session().query_map(
             "SELECT a.revision,c.activated_ms FROM dispositor_active a

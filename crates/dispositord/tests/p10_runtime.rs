@@ -913,3 +913,191 @@ async fn dedicated_poller_retries_missing_bundle_after_startup_fallback() {
     fs::rename(&missing, &manifest).unwrap();
     eventual(async || (ledger.inspect().await.ok()?.active.first()?.2 != old).then_some(())).await;
 }
+
+async fn scheduled_docket_rollback(command: &str) {
+    let fixture = Fixture::new();
+    let p = fixture.dir.path();
+    let declaration = p.join("declaration");
+    let (a, b, pair_count) = match command {
+        "run-keryx-poller" => {
+            let yaml = include_str!("../../../examples/keryx/p05-poller.yaml");
+            let package = |cron| {
+                json!({"docket_yaml":yaml.replace("* * * * *", cron),"binding":fixture.binding})
+                    .to_string()
+            };
+            (package("0 0 1 1 *"), package("0 1 1 1 *"), 1)
+        }
+        "run-keryx-matrix" => {
+            let yaml = include_str!("../../../examples/keryx/p07-matrix.yaml")
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("authentication:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let bindings: Vec<_> = [("a-b", "c"), ("a-b", "b-c"), ("a", "b-c")]
+                .into_iter()
+                .map(|(tenant, endpoint)| {
+                    let mut binding = fixture.binding.clone();
+                    binding["tenant"] = json!(tenant);
+                    json!({"tenant_id":tenant,"endpoint_id":endpoint,"binding":binding})
+                })
+                .collect();
+            let package = |date| {
+                json!({"docket_yaml":yaml.replace("29 2", date),"matrix_bindings":bindings})
+                    .to_string()
+            };
+            (package("1 1"), package("2 1"), 3)
+        }
+        "run-native-fixture" => {
+            let yaml = include_str!("../../../examples/native-http.yaml");
+            let docket = |cron| yaml.replace("0 * * * * * *", cron);
+            (docket("0 0 0 1 1 * *"), docket("0 1 0 1 1 * *"), 1)
+        }
+        _ => unreachable!(),
+    };
+    let write = |text: &str| {
+        fs::write(p.join("next"), text).unwrap();
+        fs::rename(p.join("next"), &declaration).unwrap();
+    };
+    let run = || {
+        let mut cmd = fixture.cli();
+        cmd.arg(command)
+            .arg(&declaration)
+            .arg(p.join("db"))
+            .args(["127.0.0.1:0", "1"]);
+        cmd
+    };
+    write(&a);
+    let (mut host, _) = fixture.start(run()).await;
+    let db = rusqlite::Connection::open(p.join("db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let active = || {
+        db.prepare("SELECT revision FROM dispositor_active ORDER BY revision")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let schedules = || {
+        db.prepare(
+            "SELECT recurring_id FROM runtime_recurring WHERE enabled=1 ORDER BY recurring_id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let original = active();
+    assert_eq!(original.len(), pair_count);
+    let expected = original
+        .iter()
+        .map(|rev| format!("dispositor:{rev}"))
+        .collect::<Vec<_>>();
+    eventual(async || (schedules() == expected).then_some(())).await;
+
+    // Remove the projected rows and prevent their recreation in one SQLite
+    // transaction. The registry stays writable, and recovery is observable
+    // even when the final declaration is exactly the original bytes.
+    let fault_projection = || {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM runtime_recurring;
+             CREATE TRIGGER fail_projection BEFORE INSERT ON runtime_recurring
+             BEGIN SELECT RAISE(ABORT, 'synthetic projection failure'); END;
+             COMMIT;",
+        )
+        .unwrap();
+    };
+    let repair_projection = || db.execute_batch("DROP TRIGGER fail_projection").unwrap();
+    fault_projection();
+    let log = p.join("host.log");
+    let logged = |message: &str| fs::read_to_string(&log).unwrap().contains(message);
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    write(&b);
+    let replacement = eventual(async || {
+        let revisions = active();
+        (revisions.len() == pair_count && revisions.iter().all(|r| !original.contains(r)))
+            .then_some(revisions)
+    })
+    .await;
+    assert!(schedules().is_empty());
+    write(&a);
+    timeout(Duration::from_secs(4), async {
+        while active() != original {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("restored A never committed during projection failure; active: {:?}; replacement: {replacement:?}; log: {}", active(), fs::read_to_string(&log).unwrap()));
+    assert!(schedules().is_empty());
+
+    // Repair on the same daemon, without another declaration edit or restart.
+    repair_projection();
+    eventual(async || (schedules() == expected).then_some(())).await;
+    assert_eq!(active(), original);
+
+    // Force a real precommit write failure: replacing the active set must
+    // roll back to A, and startup can still verify it while projection is down.
+    host.graceful().await;
+    fault_projection();
+    db.execute_batch(
+        "CREATE TRIGGER fail_registry BEFORE INSERT ON dispositor_active
+         BEGIN SELECT RAISE(ABORT, 'synthetic registry failure'); END;",
+    )
+    .unwrap();
+    write(&b);
+    let (mut host, _) = fixture.start(run()).await;
+    assert_eq!(active(), original);
+    assert!(logged("resumed verified active revision"));
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    host.graceful().await;
+    db.execute_batch("DROP TRIGGER fail_registry").unwrap();
+
+    // The same valid B now commits during startup, despite projection still failing.
+    let (mut host, _) = fixture.start(run()).await;
+    assert_eq!(active(), replacement);
+    assert!(!logged("resumed verified active revision"));
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    write(&a);
+    eventual(async || (active() == original).then_some(())).await;
+    repair_projection();
+    eventual(async || (schedules() == expected).then_some(())).await;
+    assert_eq!(active(), original);
+
+    // Explicit removal still clears the registry and drains work. A fault
+    // disabling old schedules does not turn removal into rejection, even
+    // when starting with the file still absent. Repair needs no file edit.
+    db.execute_batch(
+        "CREATE TRIGGER fail_disable BEFORE UPDATE ON runtime_recurring
+         WHEN NEW.enabled=0
+         BEGIN SELECT RAISE(ABORT, 'synthetic disable failure'); END;",
+    )
+    .unwrap();
+    fs::remove_file(&declaration).unwrap();
+    eventual(async || logged("docket removed; existing work drains").then_some(())).await;
+    assert!(active().is_empty());
+    assert_eq!(schedules(), expected);
+    host.graceful().await;
+    let (_host, _) = fixture.start(run()).await;
+    assert!(active().is_empty());
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    db.execute_batch("DROP TRIGGER fail_disable").unwrap();
+    eventual(async || schedules().is_empty().then_some(())).await;
+    assert!(active().is_empty());
+}
+
+#[tokio::test]
+async fn poller_watcher_rolls_back_during_schedule_projection_fault() {
+    scheduled_docket_rollback("run-keryx-poller").await;
+}
+
+#[tokio::test]
+async fn matrix_watcher_rolls_back_during_schedule_projection_fault() {
+    scheduled_docket_rollback("run-keryx-matrix").await;
+}
+
+#[tokio::test]
+async fn plain_watcher_rolls_back_during_schedule_projection_fault() {
+    scheduled_docket_rollback("run-native-fixture").await;
+}
