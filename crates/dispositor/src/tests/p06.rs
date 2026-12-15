@@ -754,3 +754,78 @@ async fn assert_scheduled_lineages(
         .find(|(_, key)| key == &posts.last().unwrap().0)
         .unwrap()
 }
+
+#[tokio::test]
+async fn legacy_recurring_evidence_survives_projection_disable_and_reenable() {
+    let http = Loopback::bind().await;
+    http.queue([linked("same-record", &[])]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = db(&dir);
+    let clock = Arc::new(ManualClock(EPOCH.into()));
+    let plan = compile(&http.base, "/poll", LINK, false).unwrap();
+    let sdk = open(&path, clock.clone());
+    sdk.replace_desired(std::slice::from_ref(&plan), Retirement::Drain)
+        .await
+        .unwrap();
+    sdk.resume_desired().await.unwrap();
+    clock.set(60);
+    assert_eq!(sdk.tick().await.unwrap(), 1);
+    drain(&sdk).await;
+    let identity = assert_scheduled_lineages(&sdk, &http, &plan, 1).await;
+
+    // Recreate the old split-write scheduler's persisted lease at the next due
+    // slot. The previous successful occurrence has already set last_run_at.
+    clock.set(120);
+    let legacy = sdk
+        .engine
+        .rt
+        .recurring_store
+        .lease_due(sdk.engine.rt.clock().now(), "old-dispositor", 30)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(legacy.last_run_at.unwrap().timestamp(), EPOCH + 60);
+    assert_eq!(legacy.next_run_at.timestamp(), EPOCH + 120);
+    assert_eq!(legacy.lease_expires_at.unwrap().timestamp(), EPOCH + 150);
+    drop(sdk);
+
+    let sdk = open(&path, clock.clone());
+    let check_projection = async |enabled| {
+        let current = sdk
+            .engine
+            .rt
+            .recurring_store
+            .list()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(current.id, legacy.id);
+        assert_eq!(current.enabled, enabled);
+        assert_eq!(current.last_run_at, legacy.last_run_at);
+        assert_eq!(current.next_run_at, legacy.next_run_at);
+        assert_eq!(current.lease_owner, legacy.lease_owner);
+        assert_eq!(current.lease_expires_at, legacy.lease_expires_at);
+    };
+    sdk.resume_desired().await.unwrap();
+    check_projection(true).await;
+    assert_eq!(sdk.tick().await.unwrap(), 0); // Lease has not expired.
+    sdk.replace_desired(&[], Retirement::Drain).await.unwrap();
+    sdk.reconcile_schedules().await.unwrap();
+    check_projection(false).await;
+    clock.set(181); // A normal reactivation would skip the old due slot.
+    assert_eq!(sdk.tick().await.unwrap(), 0); // Disabled, even after expiry.
+    sdk.replace_desired(std::slice::from_ref(&plan), Retirement::Drain)
+        .await
+        .unwrap();
+    sdk.resume_desired().await.unwrap();
+    check_projection(true).await;
+    let err = sdk.tick().await.unwrap_err();
+    assert!(err.to_string().contains("unresolved legacy lease"), "{err}");
+    check_projection(true).await;
+    assert_eq!(
+        assert_scheduled_lineages(&sdk, &http, &plan, 1).await,
+        identity
+    );
+}

@@ -870,7 +870,11 @@ impl Sdk {
             let entry = desired.remove(&schedule.id);
             let enabled = entry.is_some();
             let previous = schedule.next_run_at;
+            // A retained split-write lease marks an ambiguous occurrence. Keep
+            // its due slot intact for operator reconciliation and Stasis fencing.
             if let Some((_, Some(cutoff))) = entry
+                && schedule.lease_owner.is_none()
+                && schedule.lease_expires_at.is_none()
                 && previous <= cutoff
             {
                 // Rollback reuses the identity, not the missed slots from an
