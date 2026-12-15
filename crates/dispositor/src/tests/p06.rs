@@ -640,3 +640,76 @@ async fn sqlite_crash_resumes_first_unfinished_page_and_preserves_effects() {
         }
     }
 }
+
+#[tokio::test]
+async fn stasis_recurring_enqueue_before_cadence_save_reopens_with_duplicate_lineage() {
+    let http = Loopback::bind().await;
+    http.queue([linked("same-record", &[]), linked("same-record", &[])]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = db(&dir);
+    let clock = Arc::new(ManualClock(EPOCH.into()));
+    let sdk = open(&path, clock.clone());
+    let plan = compile(&http.base, "/poll", LINK, false).unwrap();
+    sdk.activate_keryx_poller(&plan, true).await.unwrap();
+    let schedule = sdk
+        .engine
+        .rt
+        .recurring_store
+        .list()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    // Fail only the cadence advance; the recurring lease and enqueue commit.
+    sdk.engine
+        .rt
+        .job_store
+        .session()
+        .execute(
+            "CREATE TRIGGER fail_cadence BEFORE UPDATE ON runtime_recurring
+         WHEN new.next_run_at != old.next_run_at
+         BEGIN SELECT RAISE(ABORT, 'injected cadence write failure'); END",
+            [],
+        )
+        .unwrap();
+    clock.set(60);
+    assert!(sdk.tick().await.is_err());
+    let first = sdk.inspect().await.unwrap().jobs;
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        sdk.engine.rt.recurring_store.list().await.unwrap()[0].next_run_at,
+        schedule.next_run_at
+    );
+    drop(sdk);
+
+    let sdk = open(&path, clock.clone());
+    sdk.engine
+        .rt
+        .job_store
+        .session()
+        .execute("DROP TRIGGER fail_cadence", [])
+        .unwrap();
+    clock.set(91); // Recurring lease expired, before the next logical minute.
+    let materialized = sdk.tick().await.unwrap();
+    drain(&sdk).await;
+    let jobs = sdk.inspect().await.unwrap().jobs;
+    let first_lineage = &first[0].id;
+    let roots: HashSet<_> = jobs
+        .iter()
+        .filter(|j| j.kind.as_deref() == Some("page"))
+        .map(|j| j.id.as_str())
+        .collect();
+    let delivery_keys: HashSet<_> = jobs
+        .iter()
+        .filter(|j| j.kind.as_deref() == Some("delivery"))
+        .map(|j| j.id.as_str())
+        .collect();
+    assert!(roots.contains(first_lineage.as_str()));
+    // Pin-specific negative contract: do not remove the release gate until
+    // this can assert one lineage and one delivery identity instead.
+    assert_eq!((materialized, roots.len(), delivery_keys.len()), (1, 2, 2));
+    assert!(jobs.iter().all(|j| j.state == "Succeeded"));
+    let posts = http.wire.posts.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert_ne!(posts[0].0, posts[1].0);
+}

@@ -2,7 +2,7 @@
 
 The seeded engine-neutral transform contract is unchanged. `dispositor-core::docket`
 adds a strict version-one YAML model and immutable `IntegrationPlan`. Stasis is
-pinned at `c40adec2007c5dacf4fc46151d63f7e514195349`, package `stasis-rs`,
+pinned at `d96be0b88b92f2187c8e3fbac56a2541d9f2dd71`, package `stasis-rs`,
 `default-features = false`, `features = ["sqlite"]`. Its Grapheme integration is
 not enabled. The standalone host instead uses the independently pinned Grapheme
 bridge for its default `run` mode.
@@ -240,3 +240,7 @@ steps/depth, but the pinned backend cannot enforce hard per-call WASM
 CPU/deadline, memory or output quotas. A blocking call cannot be force-preempted.
 This is a **trusted-module-only** deployment, not hostile code isolation; see
 [adapter limits](../crates/dispositor-grapheme/README.md).
+
+### Stasis SQLite upgrade
+
+This workspace pins EntasisLabs `stasis-rs` to the commit for [v0.17.1](https://github.com/EntasisLabs/stasis/releases/tag/v0.17.1), with only the `sqlite` feature enabled. Opening a ledger from the previous v0.15.0 pin applies Stasis migrations 5 and 6 (additive poison and handler-step tables). A disposable ledger produced by the baseline daemon retained its active revision, recurring row, job IDs, admission replay and in-flight retry's wire idempotency key through that upgrade. Take an offline SQLite backup before upgrading; use the backup for rollback rather than assuming a downgraded daemon supports the new schema. The [recurring crash-recovery release gate](p05-scheduled-http-polling.md#what-the-handoff-guarantees) remains open.

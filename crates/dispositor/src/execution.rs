@@ -151,7 +151,7 @@ pub(crate) struct Record {
 fn compiled_page_id(revision: &str, run: &str, page: u32) -> String {
     key(&["compiled-page", revision, run, &page.to_string()])
 }
-// Locked Stasis c40adec store_runtime::materialize_recurring. `scheduled_at`
+// Stasis 0.17.1 store_runtime::materialize_recurring. `scheduled_at`
 // is mutable under deferral/retry; the occurrence's enqueue key is not.
 fn creation_time(
     revision: &str,
@@ -849,8 +849,7 @@ fn settle_delivery(
     }
 }
 
-// Renew Stasis authority while awaiting bounded transport or a native transform.
-// No private lease state or retry mechanism is maintained in Dispositor.
+// Stasis renews the grant during handlers and fences completion.
 #[async_trait::async_trait]
 impl JobConsumer<Work> for std::sync::Weak<Engine> {
     async fn consume(&self, work: Work, ctx: JobContext) -> JobResult<Value> {
@@ -867,17 +866,10 @@ impl JobConsumer<Work> for std::sync::Weak<Engine> {
             return Err(fatal("retired docket revision"));
         }
         let mut cancellation = ctx.cancellation.clone();
-        let execution = engine.execute(work, ctx.clone());
-        tokio::pin!(execution);
-        loop {
-            tokio::select! {
-                biased;
-                _=async { let _ = cancellation.wait_for(|canceled| *canceled).await; }=>return Err(fatal("execution canceled")),
-                result=&mut execution=>return result,
-                _=tokio::time::sleep(Duration::from_secs(10))=>{
-                    ctx.heartbeat().await.map_err(|_|retry("execution authority renewal failed"))?;
-                }
-            }
+        tokio::select! {
+            biased;
+            _ = cancellation.wait_for(|canceled| *canceled) => Err(JobConsumeError::Cancelled),
+            result = engine.execute(work, ctx) => result,
         }
     }
 }
