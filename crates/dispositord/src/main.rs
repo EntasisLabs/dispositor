@@ -5,6 +5,7 @@ mod p01;
 mod p03;
 mod p10;
 mod p11;
+mod signed;
 
 use axum::{
     Json, Router,
@@ -125,6 +126,12 @@ fn grapheme_backend(existing_only: bool) -> Result<GraphemeTransform, Box<dyn st
         GraphemeTransform::with_trusted_modules(store, approved, ExecutionLimits::default())
             .map_err(bridge_error)?,
     )
+}
+
+fn management_router(sdk: Sdk) -> Router {
+    Router::new()
+        .route("/inspect", get(inspect))
+        .with_state(sdk)
 }
 
 fn router(sdk: Sdk) -> Router {
@@ -282,6 +289,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Bind the management/HTTP socket before activation starts listeners.
             let listener = tokio::net::TcpListener::bind(address).await?;
             let management = listener.local_addr()?;
+            let signed_listener = if let Some(value) = std::env::var_os("DISPOSITOR_SIGNED_LISTEN")
+            {
+                if !matches!(args[1].as_str(), "run" | "run-native-fixture" | "run-keryx") {
+                    return Err("signed ingress unsupported in this run mode".into());
+                }
+                let addr: std::net::SocketAddr = value
+                    .to_str()
+                    .ok_or("invalid signed listener")?
+                    .parse()
+                    .map_err(|_| "invalid signed listener")?;
+                if !addr.ip().is_loopback() {
+                    return Err("signed ingress must bind loopback".into());
+                }
+                Some(tokio::net::TcpListener::bind(addr).await?)
+            } else {
+                None
+            };
             let mut desired = None;
             let (sdk, previous, mut ingress) = if desired_mode {
                 let sdk = open(db, concurrency, false)?;
@@ -493,7 +517,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::time::sleep(delay).await;
                 }
             });
-            let app = if keryx_mode || desired_mode {
+            let signed_task = signed_listener.map(|listener| {
+                let mut stop = watch_stop.subscribe();
+                let signed_app = p03::ingress_router(sdk.clone(), true);
+                eprintln!(
+                    "signed webhook listener on {}",
+                    listener.local_addr().expect("bound listener")
+                );
+                tokio::spawn(async move {
+                    axum::serve(listener, signed_app)
+                        .with_graceful_shutdown(async move {
+                            let _ = stop.changed().await;
+                        })
+                        .await
+                })
+            });
+            let app = if signed_task.is_some() {
+                management_router(sdk)
+            } else if keryx_mode || desired_mode {
                 p03::router(sdk)
             } else {
                 router(sdk)
@@ -512,6 +553,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = serve_stop.changed().await;
                 })
                 .await;
+            if let Some(task) = signed_task {
+                task.await??;
+            }
             signal.abort();
             let _ = signal.await;
             let _ = watcher.await;

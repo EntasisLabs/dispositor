@@ -1041,6 +1041,33 @@ impl Sdk {
         payload: Value,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<String, ReceiverAdmissionError> {
+        self.submit_receiver(authorized, event_key, record_id, payload, deadline, false)
+            .await
+    }
+
+    /// Signed HTTP intake: the durable webhook root is also the replay record.
+    /// A retry may use a new signature, but must keep its original record and payload.
+    pub async fn submit_signed_receiver(
+        &self,
+        authorized: &IntegrationPlan,
+        event_key: &str,
+        record_id: &str,
+        payload: Value,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<String, ReceiverAdmissionError> {
+        self.submit_receiver(authorized, event_key, record_id, payload, deadline, true)
+            .await
+    }
+
+    async fn submit_receiver(
+        &self,
+        authorized: &IntegrationPlan,
+        event_key: &str,
+        record_id: &str,
+        payload: Value,
+        deadline: tokio::time::Instant,
+        strict_duplicate: bool,
+    ) -> std::result::Result<String, ReceiverAdmissionError> {
         use ReceiverAdmissionError as Rejected;
         let _guard = tokio::time::timeout_at(deadline, self.intake.lock())
             .await
@@ -1055,6 +1082,37 @@ impl Sdk {
             .map_err(|_| Rejected::Invalid)?;
         if tokio::time::Instant::now() >= deadline {
             return Err(Rejected::Deadline);
+        }
+        if strict_duplicate {
+            use stasis::domain::runtime::typed_contract::{StasisJob, TypedJobEnvelope};
+            let docket = authorized.docket();
+            if !docket.webhook || authorized.native_receiver().is_some() {
+                return Err(Rejected::Inactive);
+            }
+            let id = key(&["webhook", &docket.tenant, &docket.integration, event_key]);
+            let existing = tokio::time::timeout_at(
+                deadline,
+                self.engine.rt.job_store.find_by_idempotency_key(&id),
+            )
+            .await
+            .map_err(|_| Rejected::Deadline)?
+            .map_err(|_| Rejected::Uncertain)?;
+            if let Some(job) = existing {
+                let env = serde_json::from_str::<TypedJobEnvelope<Work>>(&job.payload_ref)
+                    .map_err(|_| Rejected::Uncertain)?;
+                if env.version != Work::VERSION || job.job_type != Work::NAME {
+                    return Err(Rejected::Uncertain);
+                }
+                return match env.payload {
+                    Work::Record {
+                        run,
+                        record_id: saved_id,
+                        payload: saved,
+                        ..
+                    } if run == id && saved_id == record_id && saved == payload => Ok(job.id),
+                    _ => Err(Rejected::Invalid),
+                };
+            }
         }
         self.submit_record(authorized, event_key, record_id, payload, Some(deadline))
             .await
