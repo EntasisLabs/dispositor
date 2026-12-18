@@ -186,6 +186,15 @@ fn retry(s: &str) -> JobConsumeError {
     JobConsumeError::retry_after(Duration::from_millis(200), s)
 }
 
+fn declared_retry(policy: &Retry, attempt: u32, message: &str) -> JobConsumeError {
+    // Stasis 0.18 applies full jitter to implicit backoff. Preserve the
+    // declared delivery delay with its durable, explicit retry-after mechanism.
+    let delay = u64::from(policy.initial_delay_seconds)
+        .saturating_mul(2_u64.saturating_pow(attempt.saturating_sub(1)))
+        .min(u64::from(policy.max_delay_seconds));
+    JobConsumeError::retry_after(Duration::from_secs(delay), message)
+}
+
 impl Engine {
     async fn body(&self, response: reqwest::Response) -> JobResult<Vec<u8>> {
         Self::bounded_body(response, self.options.max_body_bytes).await
@@ -760,7 +769,11 @@ impl Engine {
                         })
                         .await;
                     return settle_delivery(outcome, &destination, |message| {
-                        JobConsumeError::retry(message)
+                        if let Some(policy) = delivery.retry.as_ref() {
+                            declared_retry(policy, ctx.attempt, message)
+                        } else {
+                            JobConsumeError::retry(message)
+                        }
                     });
                 }
                 let dest = d
@@ -785,13 +798,7 @@ impl Engine {
                 let policy = plan.http_forwarding(&dest.id);
                 let retry_delivery = |message: &str| {
                     if let Some(r) = policy.and_then(|p| p.retry.as_ref()) {
-                        // Stasis 0.18 applies full jitter to implicit backoff.
-                        // Preserve the declared HTTP delay (and credential rotation
-                        // window) using its durable, explicit retry-after mechanism.
-                        let delay = u64::from(r.initial_delay_seconds)
-                            .saturating_mul(2_u64.saturating_pow(ctx.attempt.saturating_sub(1)))
-                            .min(u64::from(r.max_delay_seconds));
-                        JobConsumeError::retry_after(Duration::from_secs(delay), message)
+                        declared_retry(r, ctx.attempt, message)
                     } else {
                         retry(message)
                     }
