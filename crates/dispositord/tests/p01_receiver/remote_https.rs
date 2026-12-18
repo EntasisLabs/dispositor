@@ -88,7 +88,7 @@ forwarding:
       type: https
       url: {dest}
       authentication: {{type: bearer, credential_ref: approved}}
-      retry_policy: {{max_attempts: 4, backoff_strategy: exponential, initial_delay_seconds: 2, max_delay_seconds: 2}}
+      retry_policy: {{max_attempts: 4, backoff_strategy: exponential, initial_delay_seconds: 5, max_delay_seconds: 5}}
 "#
     );
     let package = dir.join("poller.json");
@@ -184,9 +184,18 @@ forwarding:
             // Wait for recorded rejection before stopping and rotating.
             loop {
                 let status = inspect(&http, &base(&log)).await;
-                if status["jobs"].as_array().unwrap().iter().any(|j| {
-                    j["kind"] == "delivery" && j["error"] == "delivery retryable rejection"
-                }) {
+                if status["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|j| {
+                        j["kind"] == "delivery"
+                            && j["error"] == "delivery retryable rejection"
+                            && j["state"] == "Enqueued"
+                    })
+                    .count()
+                    == 2
+                {
                     break;
                 }
                 assert!(Instant::now() < deadline, "rejection not durable");
@@ -197,7 +206,7 @@ forwarding:
             host = start(&db, ca);
             wait_log(&log, "dispositord fixture listening on").await;
         }
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(45);
         let status = loop {
             let status = inspect(&http, &base(&log)).await;
             let jobs = status["jobs"].as_array().unwrap();

@@ -133,6 +133,16 @@ fn forwarding(f: &Forwarding, path: &str) -> Result<(), SpecError> {
             "duplicate destination name ignoring case",
         )?;
         super::forwarding::check_credential_fields(d, &path)?;
+        if d.kind == "https" {
+            require(
+                d.url
+                    .as_deref()
+                    .is_some_and(super::receiver::remote_https_url),
+                &format!("{path}.url"),
+                "expected canonical HTTPS endpoint",
+            )?;
+            super::forwarding::lower(i, d)?;
+        }
         if d.native.is_some() {
             super::forwarding::lower_native(i, d)?;
         }
@@ -255,6 +265,33 @@ pub(super) fn validate(d: &Docket) -> Result<Overrides<'_>, SpecError> {
             text(&server.kind, "scheduler.server.type")?;
             text(&server.name, "scheduler.server.name")?;
             text(&server.address, "scheduler.server.address")?;
+            if server.kind == "https" {
+                require(
+                    super::receiver::remote_https_url(&server.address),
+                    "scheduler.server.address",
+                    "expected canonical HTTPS endpoint",
+                )?;
+                require(
+                    !matrix,
+                    "scheduler.server.type",
+                    "HTTPS remote source does not support matrices",
+                )?;
+                require(
+                    server.authentication.as_ref().is_some_and(|a| {
+                        matches!(a.kind.as_str(), "api_key" | "bearer")
+                            && a.secret_env
+                                .as_ref()
+                                .is_some_and(|r| crate::docket::valid_id(r))
+                            && a.token.is_none()
+                            && a.token_url.is_none()
+                            && a.client_id_env.is_none()
+                            && a.client_secret_env.is_none()
+                            && a.scope.is_none()
+                    }),
+                    "scheduler.server.authentication",
+                    "expected scoped API key or bearer reference, no inline credential or issuer",
+                )?;
+            }
             require(
                 server.timeout_seconds > 0,
                 "scheduler.server.timeout_seconds",
