@@ -32,7 +32,8 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y clang libclang-dev cmake pkg-config protobuf-compiler libssl-dev skopeo
           else
-            brew install protobuf || brew list protobuf
+            brew list protobuf >/dev/null 2>&1 || brew install protobuf
+            brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
           fi
           rustup default stable
           rustup target add wasm32-wasip1

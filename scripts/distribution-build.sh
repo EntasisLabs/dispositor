@@ -14,7 +14,11 @@ name="dispositor-$version-$platform"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$out" "$work/$name/orders-demo" "$work/home" "$work/tmp" "$work/run"
-export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 COPYFILE_DISABLE=1
+if [[ $(uname -s) == Darwin ]]; then
+  export MACOSX_DEPLOYMENT_TARGET=15.0 OPENSSL_STATIC=1
+  export OPENSSL_DIR=$(brew --prefix openssl@3)
+fi
 export CARGO_TARGET_DIR="$work/target"
 cargo build --release --locked -p dispositord
 example="$PWD/examples/grapheme-orders"
@@ -22,6 +26,10 @@ CARGO_TARGET_DIR="$work/guest" cargo build --release --locked --manifest-path "$
 stage="$work/$name"
 install -m 755 "$work/target/release/dispositord" "$stage/dispositord"
 strip "$stage/dispositord"
+if [[ $(uname -s) == Darwin ]]; then
+  codesign --force --sign - "$stage/dispositord"
+  otool -L "$stage/dispositord" | tail -n +2 | awk '$1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { print "Non-system runtime dependency: " $1; failed=1 } END {exit failed}'
+fi
 for mapping in billing warehouse; do
   entry=ToBilling; [[ $mapping != warehouse ]] || entry=ToWarehouse
   "$stage/dispositord" bundle-publish "$stage/orders-demo/bundles" "$example/$mapping.gr" "$entry" projection emit "$work/guest/wasm32-wasip1/release/dispositor-example-projection.wasm" > "$stage/orders-demo/$mapping.json"
@@ -30,7 +38,7 @@ cp distribution/INSTALL.md "$stage/README.md"
 {
   printf 'version=%s\ncommit=%s\nprofile=release\nplatform=%s\n' "$version" "$expected" "$platform"
   rustc -vV; uname -smr
-  if [[ $(uname -s) == Linux ]]; then ldd "$stage/dispositord"; else sw_vers; otool -L "$stage/dispositord"; fi
+  if [[ $(uname -s) == Linux ]]; then ldd --version | sed -n '1p'; ldd "$stage/dispositord"; else sw_vers; otool -L "$stage/dispositord"; fi
 } > "$stage/BUILD.txt"
 (cd "$stage"; find . -type f -print | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done > "$work/SHA256SUMS")
 cp "$work/SHA256SUMS" "$stage/"

@@ -41,3 +41,5 @@ Then read the **[Grapheme order mappings](examples/grapheme-orders/README.md)**:
 - **Work on Dispositor:** The workspace contains `dispositor-core` (configuration and plans), `dispositor` (SDK and HTTP runtime), `dispositord` (daemon and CLI), `dispositor-grapheme` (transform bridge), and protocol adapter crates. See the [verification notes](docs/combined-verification.md) for test commands. RabbitMQ broker tests need a disposable broker and aren’t part of the offline workspace run.
 
 See [the packaged orders demo](docs/orders-demo.md) for the one-command local proof and candidate installation.
+
+For owner setup, native archives, Docker and the download-site manifest contract, see [official distribution](docs/distribution.md). Releases are explicitly opt-in.
