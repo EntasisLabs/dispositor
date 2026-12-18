@@ -1,0 +1,12 @@
+# Orders demo (candidate)
+
+Install separately: obtain the complete versioned Linux x86-64 GNU archive from a trusted builder, verify its separately supplied SHA-256 checksum, then extract it into a private directory. Keep `dispositord` and `orders-demo/` together; do not grant trust to arbitrary replacement bundles. There is no public release yet. No Rust, Python, Docker, external services, or user ledger are needed to run the installed binary. A plain source build without the packaged assets is not an installation.
+
+```sh
+./dispositord demo orders
+./dispositord demo orders --json
+```
+
+One synthetic order enters the ordinary daemon over an ephemeral loopback port. It uses a fresh SQLite ledger and real pinned Grapheme bundles. Billing receives one invoice, warehouse receives two identical fulfillment requests (503 then 200), with the same warehouse delivery key. The result checks complete JSON equality (including no unexpected fields), raw retry bytes, distinct keys across destinations, shared run ID, HTTP statuses and durable terminal job states. JSON stdout is a single success report; errors go to stderr with nonzero status. The run has a 30-second deadline. The demo ignores operator bundle settings and does not touch existing ledgers. Run with `--retain-ledger` to retain the private temporary directory (including logs, SQLite and policy) and print its location on stderr, even if the proof fails. Otherwise the child is reaped and the directory deleted on completion, failure or handled SIGINT/SIGTERM. Forced termination such as SIGKILL or power loss cannot guarantee cleanup. The demo stops its disposable child after validation; the retained ledger is an offline SQLite recovery artifact, not a production database.
+
+Builder (Linux x86-64 only): install the normal Rust workspace build prerequisites and `wasm32-wasip1`; in a clean checkout run `scripts/package-orders-demo.sh /absolute/outside/checkout`. This creates a versioned candidate archive using the locked dev-profile daemon, pinned Grapheme compiler and locked example guest. No upload is performed. The package's trust root is the complete archive, not user-provided module grants. This is not a general untrusted-mapping sandbox. Linux GNU ABI compatibility depends on builder libc; macOS, Windows, ARM and musl are not attested. No external exactly-once guarantee is made. Removing the candidate directory removes the installation; no schema or production configuration changes are introduced by the demo.

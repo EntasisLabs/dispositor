@@ -1,4 +1,5 @@
 //! Thin, loopback-only milestone fixture host. Embedders use the same SDK.
+mod demo;
 mod ops;
 mod p01;
 mod p03;
@@ -204,8 +205,9 @@ async fn wait_shutdown() {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: dispositord validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; ops ...; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-desired MANIFEST DB or run-keryx|run-keryx-poller|run-keryx-matrix PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-desired, run-keryx, run-keryx-poller, run-keryx-matrix and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
+    let usage = "usage: dispositord demo orders [--json] [--retain-ledger]; validate|plan DOCKET; docket inspect|validate|compile|preview FILE or docket schema; inspect DB; ops ...; receiver-capabilities PACKAGE; bundle-publish STORE SOURCE ENTRYPOINT MODULE OP WASM; run|run-native-fixture DOCKET DB or run-desired MANIFEST DB or run-keryx|run-keryx-poller|run-keryx-matrix PACKAGE DB [127.0.0.1:8080] [workers=4]. run, run-desired, run-keryx, run-keryx-poller, run-keryx-matrix and receiver-capabilities require DISPOSITOR_BUNDLE_DIR and DISPOSITOR_MODULE_POLICY";
     match args.get(1).map(String::as_str) {
+        Some("demo") => return demo::cli(&args[2..]).await,
         Some("docket") => return docket_cli(&args[2..]),
         Some("validate" | "plan") => {
             let yaml = read_docket(args.get(2).ok_or(usage)?)?;
