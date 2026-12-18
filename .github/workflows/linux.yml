@@ -1,0 +1,70 @@
+name: Linux verification and candidate
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86_64 / locked recovery and candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Prepare hosted Linux builder
+        run: |
+          test "$(uname -m)" = x86_64
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake pkg-config protobuf-compiler libssl-dev
+          rustup default stable
+          rustup target add wasm32-wasip1
+          df -h "$HOME"
+      - name: Exact-head locked tests and recovery
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/verification"
+          bash docs/linux-recovery-baseline.sh "$EXPECTED_SHA" 2>&1 | tee "$RUNNER_TEMP/verification/recovery.log"
+          work=$(sed -n 's/^WORKDIR //p' "$RUNNER_TEMP/verification/recovery.log")
+          test -d "$work/target/debug"
+          printf 'CARGO_TARGET_DIR=%s/target\nCARGO_HOME=%s/cargo\n' "$work" "$work" >> "$GITHUB_ENV"
+      - name: Build and smoke unpublished candidate
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/ci-candidate.sh "$EXPECTED_SHA" "$RUNNER_TEMP/candidate"
+      - name: Upload recovery transcript
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-verification-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/verification/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload verified candidate
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-x86_64-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
