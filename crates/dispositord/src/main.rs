@@ -1,5 +1,6 @@
 //! Thin, loopback-only milestone fixture host. Embedders use the same SDK.
 mod demo;
+mod live_ops;
 mod ops;
 mod p01;
 mod p03;
@@ -56,6 +57,12 @@ async fn webhook(
     }
 }
 async fn inspect(State(sdk): State<Sdk>) -> (StatusCode, Json<Value>) {
+    if live_ops::enabled() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"use scoped management"})),
+        );
+    }
     match sdk.inspect().await {
         Ok(status) => (StatusCode::OK, Json(json!(status))),
         Err(_) => (
@@ -285,6 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 read_docket
             };
+            let operator_grants = live_ops::load()?;
             let input = read_candidate(&file);
             // Bind the management/HTTP socket before activation starts listeners.
             let listener = tokio::net::TcpListener::bind(address).await?;
@@ -532,13 +540,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await
                 })
             });
+            let live_app = live_ops::router(sdk.clone(), operator_grants);
             let app = if signed_task.is_some() {
                 management_router(sdk)
             } else if keryx_mode || desired_mode {
                 p03::router(sdk)
             } else {
                 router(sdk)
-            };
+            }
+            .merge(live_app);
             eprintln!(
                 "dispositord fixture listening on {}",
                 listener.local_addr()?

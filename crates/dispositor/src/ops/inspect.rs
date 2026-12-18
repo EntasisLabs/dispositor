@@ -51,6 +51,7 @@ impl Default for InspectionQuery<'_> {
 
 #[derive(Debug, Serialize)]
 pub struct Inspection {
+    pub version: u8,
     /// Current configured (tenant, integration, revision), not the historical join.
     pub active: Vec<(String, String, String)>,
     pub active_truncated: bool,
@@ -79,6 +80,7 @@ pub struct JobInspection {
     pub completed_attempts: usize,
     pub outcomes: Vec<String>,
     pub outcomes_truncated: bool,
+    pub attempt_history: Vec<AttemptInspection>,
     pub execution_epoch: u64,
     pub incarnation: u64,
     pub terminal_cycle: u64,
@@ -86,7 +88,32 @@ pub struct JobInspection {
     pub error: Option<String>,
 }
 
-fn label(s: &str) -> bool {
+#[derive(Debug, Serialize)]
+pub struct AttemptInspection {
+    pub number: u32,
+    pub finished_at: String,
+    pub outcome: String,
+    pub delivery_evidence: Option<&'static str>,
+    pub error: Option<String>,
+}
+
+fn delivery_evidence(outcome: &str, error: Option<&str>) -> &'static str {
+    match (outcome, error) {
+        ("Succeeded", _) => "acknowledged",
+        (
+            _,
+            Some(
+                "delivery pre-send connection failed"
+                | "delivery pre-send credential unavailable"
+                | "native delivery transport unavailable",
+            ),
+        ) => "failed_before_send",
+        (_, Some("delivery permanent rejection" | "delivery retryable rejection")) => "failed_send",
+        _ => "unknown_remote_outcome",
+    }
+}
+
+pub(super) fn label(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -202,6 +229,7 @@ fn project(job: Job, run_filter: Option<&str>) -> Option<JobInspection> {
         completed_attempts: 0,
         outcomes: Vec::new(),
         outcomes_truncated: false,
+        attempt_history: Vec::new(),
         execution_epoch: job.execution_epoch,
         incarnation: job.incarnation,
         terminal_cycle: job.terminal_cycle,
@@ -258,22 +286,53 @@ impl Sdk {
         {
             return Err(error("invalid inspection query"));
         }
-        self.inspect_ops_inner(query)
+        self.inspect_ops_inner(query, None)
             .await
             .map_err(|_| error("inspection unavailable"))
     }
 
-    async fn inspect_ops_inner(&self, query: InspectionQuery<'_>) -> Result<Inspection> {
-        let active: Vec<(String, String, String)> = self.engine.rt.job_store.session().query_map(
+    /// Scope is matched against the verified historical plan before pagination.
+    pub async fn inspect_scoped(
+        &self,
+        query: InspectionQuery<'_>,
+        tenant: &str,
+        integration: &str,
+    ) -> Result<Inspection> {
+        if !label(tenant)
+            || !label(integration)
+            || !(1..=MAX_INSPECTION_ROWS).contains(&query.limit)
+            || query.run.is_some_and(|r| !job_id(r))
+            || query.after.is_some_and(|a| !job_id(a))
+        {
+            return Err(error("invalid inspection query"));
+        }
+        self.inspect_ops_inner(query, Some((tenant, integration)))
+            .await
+            .map_err(|_| error("inspection unavailable"))
+    }
+
+    async fn inspect_ops_inner(
+        &self,
+        query: InspectionQuery<'_>,
+        scope: Option<(&str, &str)>,
+    ) -> Result<Inspection> {
+        let active: Vec<(String, String, String)> = if let Some((t, i)) = scope {
+            self.engine.rt.job_store.session().query_map("SELECT tenant,integration,revision FROM dispositor_active WHERE tenant=?1 AND integration=?2", (t,i), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        } else {
+            self.engine.rt.job_store.session().query_map(
             "SELECT tenant,integration,revision FROM dispositor_active ORDER BY tenant,integration LIMIT ?1",
             [MAX_INSPECTION_ROWS as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        )?
+        };
         let active_truncated = active.len() > MAX_INSPECTION_ROWS;
         let active = active
             .into_iter()
             .take(MAX_INSPECTION_ROWS)
             .filter(|(tenant, integration, revision)| {
-                label(tenant) && label(integration) && revision_id(revision)
+                label(tenant)
+                    && label(integration)
+                    && revision_id(revision)
+                    && scope.is_none_or(|(t, i)| t == tenant && i == integration)
             })
             .collect();
         let mut rows = BTreeMap::new();
@@ -287,6 +346,20 @@ impl Sdk {
                     continue;
                 }
                 if let Some(row) = project(job, query.run) {
+                    if let Some((tenant, integration)) = scope {
+                        let Some(plan) = row
+                            .revision
+                            .as_deref()
+                            .and_then(|r| self.engine.plan(r).ok())
+                        else {
+                            continue;
+                        };
+                        if plan.docket().tenant != tenant
+                            || plan.docket().integration != integration
+                        {
+                            continue;
+                        }
+                    }
                     rows.insert(row.id.clone(), row);
                     if rows.len() > query.limit {
                         rows.pop_last();
@@ -353,8 +426,25 @@ impl Sdk {
                     .to_owned()
                 })
                 .collect();
+            row.attempt_history = attempts
+                .iter()
+                .skip(attempts.len().saturating_sub(MAX_OUTCOMES))
+                .zip(&row.outcomes)
+                .map(|(a, outcome)| {
+                    let error = a.error_message.as_deref().map(diagnostic);
+                    AttemptInspection {
+                        number: a.attempt_number,
+                        finished_at: a.finished_at.to_rfc3339(),
+                        outcome: outcome.clone(),
+                        delivery_evidence: (row.kind.as_deref() == Some("delivery"))
+                            .then(|| delivery_evidence(outcome, error)),
+                        error: error.map(str::to_owned),
+                    }
+                })
+                .collect();
         }
         Ok(Inspection {
+            version: 1,
             active,
             active_truncated,
             jobs,

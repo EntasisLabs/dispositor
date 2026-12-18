@@ -1,4 +1,4 @@
-//! Local operator CLI. No mutation endpoints on the daemon HTTP listener.
+//! Local operator CLI, separate from opt-in daemon management.
 use dispositor::{
     Options, Sdk,
     ops::{DuplicateRisk, InspectionLedger, InspectionQuery, ResumeTicket},

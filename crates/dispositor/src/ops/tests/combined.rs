@@ -394,3 +394,98 @@ async fn cancel_cutover_wins_resume_and_fences_worker_across_restart_and_rollbac
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn live_delivery_resume_cutover_wins_and_receipt_remains_stable() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("live.db");
+    let path = path.to_str().unwrap();
+    let a = fixture_plan("http://127.0.0.1:1/a", "sample");
+    let peer = fixture_plan("http://127.0.0.1:1/peer", "other");
+    let sdk = open(path);
+    sdk.replace_desired(&[a.clone(), peer.clone()], Retirement::Drain)
+        .await
+        .unwrap();
+    let run = submit(&sdk, "failed-live").await;
+    sdk.process_once("transform").await.unwrap();
+    // Inject an actual uncertain delivery attempt without waiting for HTTP timeout.
+    let grant = sdk
+        .engine
+        .rt
+        .job_store
+        .lease_due(
+            "default",
+            "fixture",
+            sdk.engine.rt.clock().now(),
+            60,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sdk.engine
+            .rt
+            .job_store
+            .commit_execution(
+                &grant,
+                JobExecutionOutcome::FatalFailure {
+                    message: "delivery unknown outcome; remote acceptance possible".into(),
+                    execution_id: None,
+                    diagnostics: Some(PRIVATE.into())
+                }
+            )
+            .await
+            .unwrap(),
+        CommitResult::Committed
+    );
+    let view = trace(&sdk, &run).await;
+    let failed = row(&view, &grant.id);
+    assert_eq!(
+        failed.attempt_history[0].delivery_evidence,
+        Some("unknown_remote_outcome")
+    );
+    assert!(!serde_json::to_string(&view).unwrap().contains(PRIVATE));
+    let action = |request_id| LiveResume {
+        actor: "alice",
+        tenant: "fixture",
+        integration: "sample",
+        request_id,
+        reason: "operator_reconciled",
+        ticket: ticket(failed),
+        duplicate_risk: DuplicateRisk::Acknowledge,
+    };
+    {
+        let desired = [peer.clone()];
+        let lock = sdk.intake.lock().await;
+        let cutover = sdk.replace_desired(&desired, Retirement::Cancel);
+        let resume = sdk.live_resume(action("cutover"));
+        tokio::pin!(cutover, resume);
+        queue(cutover.as_mut(), resume.as_mut()).await;
+        drop(lock);
+        let (c, r) = tokio::join!(cutover, resume);
+        c.unwrap();
+        assert_eq!(r.unwrap().result, "revision_canceled");
+    }
+    drop(sdk);
+    let sdk = open(path);
+    sdk.resume_desired().await.unwrap();
+    sdk.replace_desired(&[a, peer], Retirement::Drain)
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.live_resume(action("cutover")).await.unwrap().result,
+        "revision_canceled"
+    );
+    assert_eq!(
+        sdk.live_resume(action("after-rollback"))
+            .await
+            .unwrap()
+            .result,
+        "revision_canceled"
+    );
+    assert_eq!(
+        row(&trace(&sdk, &run).await, &grant.id).terminal_cycle,
+        failed.terminal_cycle
+    );
+}
