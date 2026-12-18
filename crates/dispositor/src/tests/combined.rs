@@ -489,21 +489,33 @@ async fn destination_mapping_handoff_crash_and_saved_delivery_after_bundle_remov
     f.remote.fail_b.store(1, Ordering::SeqCst);
     // Stop once both mappings committed, billing succeeded and warehouse failed once.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let warehouse = loop {
+    let mut pending_warehouse = None;
+    let (warehouse, due) = loop {
         sdk.process_once("resume").await.unwrap();
         let jobs = sdk.inspect().await.unwrap().jobs;
-        if jobs.iter().any(|j| {
-            j.kind.as_deref() == Some("delivery")
-                && j.destination.as_deref() == Some("a")
-                && j.state == "Succeeded"
-        }) {
+        // The recovered mapping can be scheduled after the sibling's delivery retry.
+        // Capture and defer the first B failure before driving any more manual work,
+        // rather than requiring A to finish within B's 200 ms retry interval.
+        if pending_warehouse.is_none() {
             if let Some(j) = jobs.iter().find(|j| {
                 j.kind.as_deref() == Some("delivery")
                     && j.destination.as_deref() == Some("b")
                     && j.failures == 1
                     && j.state != "Succeeded"
             }) {
-                break j.id.clone();
+                let mut delivery = sdk.engine.rt.job_store.get(&j.id).await.unwrap().unwrap();
+                pending_warehouse = Some((j.id.clone(), delivery.scheduled_at));
+                delivery.scheduled_at += chrono::Duration::minutes(5);
+                sdk.engine.rt.job_store.save(delivery).await.unwrap();
+            }
+        }
+        if jobs.iter().any(|j| {
+            j.kind.as_deref() == Some("delivery")
+                && j.destination.as_deref() == Some("a")
+                && j.state == "Succeeded"
+        }) {
+            if let Some(pending) = pending_warehouse.take() {
+                break pending;
             }
         }
         assert!(tokio::time::Instant::now() < deadline, "{jobs:?}");
@@ -515,16 +527,8 @@ async fn destination_mapping_handoff_crash_and_saved_delivery_after_bundle_remov
         .await
         .unwrap();
     delete_manifest(&root, &b);
-    let due = sdk
-        .engine
-        .rt
-        .job_store
-        .get(&warehouse)
-        .await
-        .unwrap()
-        .unwrap()
-        .scheduled_at;
-    // Recovery clock is 60 seconds ahead; reset this test job to actual wall time.
+    // Recovery clock is 60 seconds ahead; restore the original retry deadline
+    // in actual wall time before the next crash worker opens the ledger.
     let mut delivery = sdk
         .engine
         .rt
