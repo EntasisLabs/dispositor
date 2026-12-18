@@ -437,6 +437,12 @@ fn lower_auth(auth: &Authentication) -> Result<Option<http_forwarding::Authentic
 
 /// Recheck the executable shape even when decoded from the ledger.
 pub fn validate_poller_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
+    if plan.has_destination_transforms() {
+        return Err(invalid(
+            "transform",
+            "destination transforms require a native v1 HTTP docket",
+        ));
+    }
     let d = plan.docket();
     let (Some(poll), Some(source)) = (&d.poll, plan.http_source()) else {
         return Err(invalid("scheduler", "compiled HTTP source required"));

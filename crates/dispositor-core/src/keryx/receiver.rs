@@ -298,6 +298,12 @@ pub(super) fn lower_binding(
 /// Check the supported runtime shape when resuming a retained M1 plan.
 /// The dedicated host must keep its own database; this is not provenance.
 pub fn validate_receiver_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
+    if plan.has_destination_transforms() {
+        return Err(invalid(
+            "transform",
+            "destination transforms require a native v1 HTTP docket",
+        ));
+    }
     let d = plan.docket();
     if !d.webhook || d.poll.is_some() {
         return Err(invalid(

@@ -56,6 +56,8 @@ pub struct HttpPoll {
 pub struct HttpDestination {
     pub id: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<TransformRef>,
 }
 
 /// Constructed only by validation. Revision hashes canonical, default-expanded JSON.
@@ -100,6 +102,12 @@ impl IntegrationPlan {
     pub fn native_destinations(&self) -> &BTreeMap<String, native::Delivery> {
         &self.native.destinations
     }
+    pub fn has_destination_transforms(&self) -> bool {
+        self.docket
+            .destinations
+            .iter()
+            .any(|d| d.transform.is_some())
+    }
     pub fn destination_count(&self) -> usize {
         self.docket.destinations.len() + self.native.destinations.len()
     }
@@ -132,7 +140,9 @@ impl IntegrationPlan {
             return Err("forwarding policy without matching destination".into());
         }
         self.http_forwarding = policies;
-        self.validate_compiled_shape()?;
+        if !self.has_destination_transforms() || !self.http_forwarding.is_empty() {
+            self.validate_compiled_shape()?;
+        }
 
         self.rehash()?;
         Ok(self)
@@ -153,6 +163,9 @@ impl IntegrationPlan {
         Ok(self)
     }
     fn validate_compiled_shape(&self) -> Result<(), String> {
+        if self.has_destination_transforms() {
+            return Err("destination transforms require a native v1 HTTP docket".into());
+        }
         if self.http_source.is_some() {
             crate::keryx::validate_poller_plan(self)
         } else {
@@ -285,7 +298,15 @@ pub(crate) fn compile_transports(
     if !(1..=16).contains(&(docket.destinations.len() + native.destinations.len())) {
         return Err("destination count must be 1..16".into());
     }
+    if !native.is_empty() && docket.destinations.iter().any(|d| d.transform.is_some()) {
+        return Err("destination transforms require a native v1 HTTP docket".into());
+    }
     for d in &docket.destinations {
+        if let Some(reference) = &d.transform {
+            if !valid_id(&reference.entrypoint) || !valid_id(&reference.artifact_digest) {
+                return Err("invalid pinned destination transform reference".into());
+            }
+        }
         if !valid_id(&d.id) || !ids.insert(&d.id) || !url(&d.url) {
             return Err("invalid or duplicate destination".into());
         }
@@ -312,6 +333,41 @@ pub(crate) fn compile_transports(
 mod tests {
     use super::*;
     const YAML: &str = "version: 1\ntenant: fixture\nintegration: sample\nwebhook: true\ntransform: {entrypoint: echo, artifact_digest: native-v1}\ndestinations: [{id: a, url: 'http://127.0.0.1/a'}]\n";
+    #[test]
+    fn baseline_canonical_and_destination_override_validation() {
+        let canonical = r#"{"version":1,"tenant":"fixture","integration":"sample","transform":{"entrypoint":"echo","artifact_digest":"native-v1"},"poll":null,"webhook":true,"destinations":[{"id":"a","url":"http://127.0.0.1/a"}]}"#;
+        let plan = compile_yaml(YAML).unwrap();
+        assert_eq!(plan.canonical_json(), canonical);
+        assert_eq!(
+            plan.revision().0,
+            "sha256:ef5393c5de395f92cedf4ee22cee3c45c9fc2a6199b0716ced8d51ea01feb170"
+        );
+        assert_eq!(
+            decode_retained(canonical).unwrap().revision(),
+            plan.revision()
+        );
+        let override_yaml = YAML.replace("url: 'http://127.0.0.1/a'", "url: 'http://127.0.0.1/a', transform: {entrypoint: echo, artifact_digest: override-v1}");
+        let mapped = compile_yaml(&override_yaml).unwrap();
+        assert_ne!(mapped.revision(), plan.revision());
+        assert_eq!(
+            decode_retained(&mapped.canonical_json())
+                .unwrap()
+                .revision(),
+            mapped.revision()
+        );
+        assert!(
+            compile_yaml(&override_yaml.replace(", artifact_digest: override-v1", "")).is_err()
+        );
+        assert!(
+            compile_yaml(&override_yaml.replace(
+                "entrypoint: echo, artifact_digest: override-v1",
+                "entrypoint: '', artifact_digest: override-v1"
+            ))
+            .is_err()
+        );
+        assert!(crate::keryx::validate_receiver_plan(&mapped).is_err());
+        assert!(crate::keryx::validate_poller_plan(&mapped).is_err());
+    }
     #[test]
     fn canonical_revision_and_strict_validation() {
         let a = compile_yaml(YAML).unwrap();

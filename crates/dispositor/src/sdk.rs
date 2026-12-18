@@ -753,6 +753,11 @@ impl Sdk {
         }
         self.verify_transform(plan.docket().transform.resolved())
             .await?;
+        for destination in &plan.docket().destinations {
+            if let Some(reference) = &destination.transform {
+                self.verify_transform(reference.resolved()).await?;
+            }
+        }
         self.validate_schedule(plan)
     }
     fn validate_schedule(&self, plan: &IntegrationPlan) -> Result<()> {

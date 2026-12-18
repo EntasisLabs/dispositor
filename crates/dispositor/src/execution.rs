@@ -72,6 +72,13 @@ pub(crate) enum Work {
         record_id: String,
         payload: Value,
     },
+    Mapping {
+        revision: String,
+        run: String,
+        record_id: String,
+        destination: String,
+        payload: Value,
+    },
     Enrichment {
         revision: String,
         item: enrichment::Item,
@@ -116,6 +123,7 @@ impl Work {
             | Self::MatrixStart { revision }
             | Self::Page { revision, .. }
             | Self::Record { revision, .. }
+            | Self::Mapping { revision, .. }
             | Self::Enrichment { revision, .. }
             | Self::Delivery { revision, .. } => revision,
         }
@@ -126,6 +134,7 @@ impl Work {
             Self::MatrixStart { .. } => "matrix_start",
             Self::Page { .. } => "page",
             Self::Record { .. } => "record",
+            Self::Mapping { .. } => "mapping",
             Self::Enrichment { step, .. } => step.kind(),
             Self::Delivery { .. } => "delivery",
         }
@@ -321,10 +330,20 @@ impl Engine {
         record_id: &str,
         payload: Value,
     ) -> JobResult<Value> {
+        self.transform_with_reference(plan, record_id, payload, plan.docket().transform.resolved())
+            .await
+    }
+
+    async fn transform_with_reference(
+        &self,
+        plan: &crate::IntegrationPlan,
+        record_id: &str,
+        payload: Value,
+        reference: ResolvedTransform,
+    ) -> JobResult<Value> {
         let engine = self;
         let d = plan.docket();
         let revision = plan.revision();
-        let reference = d.transform.resolved();
         let transform: Arc<dyn Transform> = if let Some(backend) = &engine.backend {
             backend.clone()
         } else {
@@ -384,7 +403,6 @@ impl Engine {
     ) -> JobResult<()> {
         let engine = self;
         let d = plan.docket();
-        let revision = plan.revision().0.as_str();
         let http = d.destinations.iter().map(|target| {
             (
                 target.id.as_str(),
@@ -397,33 +415,49 @@ impl Engine {
             .iter()
             .map(|(id, target)| (id.as_str(), target.retry.as_ref()));
         for (destination, retry) in http.chain(native) {
-            let identity = key(&[
-                "delivery",
-                &d.tenant,
-                &d.integration,
-                revision,
-                run,
-                record_id,
-                destination,
-            ]);
             engine
-                .stage(
-                    ctx,
-                    identity.clone(),
-                    Work::Delivery {
-                        revision: revision.to_owned(),
-                        run: run.to_owned(),
-                        record_id: record_id.to_owned(),
-                        destination: destination.to_owned(),
-                        output: output.clone(),
-                        idempotency_key: identity,
-                    },
-                    run,
-                    retry,
-                )
+                .stage_delivery(ctx, plan, run, record_id, destination, output, retry)
                 .await?;
         }
         Ok(())
+    }
+
+    async fn stage_delivery(
+        &self,
+        ctx: &JobContext,
+        plan: &crate::IntegrationPlan,
+        run: &str,
+        record_id: &str,
+        destination: &str,
+        output: &Value,
+        retry: Option<&Retry>,
+    ) -> JobResult<()> {
+        let d = plan.docket();
+        let revision = plan.revision().0.as_str();
+        let identity = key(&[
+            "delivery",
+            &d.tenant,
+            &d.integration,
+            revision,
+            run,
+            record_id,
+            destination,
+        ]);
+        self.stage(
+            ctx,
+            identity.clone(),
+            Work::Delivery {
+                revision: revision.to_owned(),
+                run: run.to_owned(),
+                record_id: record_id.to_owned(),
+                destination: destination.to_owned(),
+                output: output.clone(),
+                idempotency_key: identity,
+            },
+            run,
+            retry,
+        )
+        .await
     }
 
     async fn execute(&self, work: Work, ctx: JobContext) -> JobResult<Value> {
@@ -733,11 +767,74 @@ impl Engine {
                 record_id,
                 payload,
             } => {
+                if plan.has_destination_transforms() {
+                    let revision = plan.revision().0.as_str();
+                    for destination in &d.destinations {
+                        let identity = key(&[
+                            "mapping",
+                            &d.tenant,
+                            &d.integration,
+                            revision,
+                            &run,
+                            &record_id,
+                            &destination.id,
+                        ]);
+                        engine
+                            .stage(
+                                &ctx,
+                                identity,
+                                Work::Mapping {
+                                    revision: revision.to_owned(),
+                                    run: run.clone(),
+                                    record_id: record_id.clone(),
+                                    destination: destination.id.clone(),
+                                    payload: payload.clone(),
+                                },
+                                &run,
+                                None,
+                            )
+                            .await?;
+                    }
+                    return Ok(json!({"stage":"record","mappings_admitted":d.destinations.len()}));
+                }
                 let output = engine.transform_record(&plan, &record_id, payload).await?;
                 engine
                     .stage_deliveries(&ctx, &plan, &run, &record_id, &output)
                     .await?;
                 Ok(json!({"stage":"record","deliveries_admitted":plan.destination_count()}))
+            }
+            Work::Mapping {
+                run,
+                record_id,
+                destination,
+                payload,
+                ..
+            } => {
+                if !plan.has_destination_transforms() {
+                    return Err(fatal("mapping missing from pinned revision"));
+                }
+                let target = d
+                    .destinations
+                    .iter()
+                    .find(|target| target.id == destination)
+                    .ok_or_else(|| fatal("destination missing from pinned revision"))?;
+                let reference = target.transform.as_ref().unwrap_or(&d.transform).resolved();
+                let output = engine
+                    .transform_with_reference(&plan, &record_id, payload, reference)
+                    .await?;
+                engine
+                    .stage_delivery(
+                        &ctx,
+                        &plan,
+                        &run,
+                        &record_id,
+                        &destination,
+                        &output,
+                        plan.http_forwarding(&destination)
+                            .and_then(|policy| policy.retry.as_ref()),
+                    )
+                    .await?;
+                Ok(json!({"stage":"mapping","destination":destination}))
             }
             Work::Enrichment { item, step, .. } => {
                 engine.execute_enrichment(&ctx, &plan, item, step).await

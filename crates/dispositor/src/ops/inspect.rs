@@ -162,7 +162,13 @@ fn project(job: Job, run_filter: Option<&str>) -> Option<JobInspection> {
         Some(Work::Enrichment { item, .. }) => {
             (Some(item.run.clone()), Some(&item.record_id), None)
         }
-        Some(Work::Delivery {
+        Some(Work::Mapping {
+            run,
+            record_id,
+            destination,
+            ..
+        })
+        | Some(Work::Delivery {
             run,
             record_id,
             destination,
