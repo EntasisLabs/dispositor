@@ -410,3 +410,86 @@ mod p08;
 
 #[path = "p09.rs"]
 mod p09;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destination_mapping_handoff_crash_and_saved_delivery_after_bundle_removal() {
+    let f = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = db(&dir);
+    let root = dir.path().join("bundles");
+    let a = publish(&root, A);
+    let b = publish(&root, B);
+    let mut config: Value = serde_json::from_str(&docket(&f.base, &a, false)).unwrap();
+    config["destinations"][1]["transform"] = json!({"entrypoint": b.entrypoint, "artifact_digest": b.artifact_digest});
+    let yaml = config.to_string();
+    // Both activation paths must reject an untrusted override, without retiring the active plan.
+    let sdk = Sdk::open_with_transform(&path, Options::default(), backend(&root, true, false)).unwrap();
+    let good = sdk.activate_yaml(&docket(&f.base, &a, false)).await.unwrap();
+    assert!(sdk.activate_yaml(&yaml).await.is_err());
+    assert_eq!(sdk.active("fixture", "sample").unwrap().revision(), good.revision());
+    drop(sdk);
+    let sdk = open(&path, &root);
+    let plan = sdk.activate_yaml(&yaml).await.unwrap();
+    let run = submit(&sdk, "original", json!({"name":"  Ada  ", "private":"never-in-inspection"})).await;
+    assert_eq!(sdk.process_once("record").await.unwrap(), Some(run.clone()));
+    let jobs = sdk.inspect().await.unwrap().jobs;
+    assert_eq!(jobs.len(), 3);
+    let first = jobs.iter().find(|j| j.kind.as_deref() == Some("mapping")).unwrap();
+    // Inject for both mapping IDs, so whichever is claimed first is fenced.
+    abort_completion(&sdk, &first.id);
+    // Stasis ordering for equally scheduled children is not part of the contract;
+    // force the sibling to be scheduled later so the fault is deterministic.
+    let other = jobs.iter().find(|j| j.kind.as_deref() == Some("mapping") && j.id != first.id).unwrap();
+    let mut sibling = sdk.engine.rt.job_store.get(&other.id).await.unwrap().unwrap();
+    sibling.scheduled_at = chrono::Utc::now() + chrono::Duration::seconds(20);
+    sdk.engine.rt.job_store.save(sibling).await.unwrap();
+    drop(sdk);
+    crash_worker_with_bundles(&path, true, Some(&root)).await;
+    let sdk = recovery(&path, &root);
+    let jobs = sdk.inspect().await.unwrap().jobs;
+    assert_eq!(jobs.len(), 3, "mapping completion lost: no visible delivery output");
+    assert_eq!(jobs.iter().filter(|j| j.kind.as_deref() == Some("mapping")).count(), 2);
+    assert!(f.remote.requests.lock().unwrap().is_empty());
+    drop_fault(&sdk);
+    f.remote.fail_b.store(1, Ordering::SeqCst);
+    // Stop once both mappings committed, billing succeeded and warehouse failed once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let warehouse = loop {
+        sdk.process_once("resume").await.unwrap();
+        let jobs = sdk.inspect().await.unwrap().jobs;
+        if jobs.iter().any(|j| j.kind.as_deref() == Some("delivery") && j.destination.as_deref() == Some("a") && j.state == "Succeeded") {
+            if let Some(j) = jobs.iter().find(|j| j.kind.as_deref() == Some("delivery") && j.destination.as_deref() == Some("b") && j.failures == 1 && j.state != "Succeeded") {
+                break j.id.clone();
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+    };
+    // Remove the pinned override only after successful mapping publication; the new
+    // active docket needs only A, so a daemon restart can validate and reopen intake.
+    sdk.activate_yaml(&docket(&f.base, &a, false)).await.unwrap();
+    delete_manifest(&root, &b);
+    let mut delivery = sdk.engine.rt.job_store.get(&warehouse).await.unwrap().unwrap();
+    delivery.scheduled_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    sdk.engine.rt.job_store.save(delivery).await.unwrap();
+    abort_completion(&sdk, &warehouse);
+    drop(sdk);
+    crash_worker_with_bundles(&path, true, Some(&root)).await;
+    assert_eq!(f.remote.requests.lock().unwrap().len(), 3); // 503, billing, accepted warehouse.
+    let sdk = recovery(&path, &root);
+    drop_fault(&sdk);
+    sdk.resume_single().await.unwrap();
+    drain(&sdk).await;
+    let jobs = sdk.inspect().await.unwrap().jobs;
+    assert_eq!(jobs.len(), 5);
+    assert!(jobs.iter().all(|j| j.run.as_deref() == Some(run.as_str()) && j.revision.as_deref() == Some(plan.revision().0.as_str())));
+    let requests = f.remote.requests.lock().unwrap();
+    assert_eq!(requests.iter().filter(|r| r.0 == "a").count(), 1);
+    let repeated: Vec<_> = requests.iter().filter(|r| r.0 == "b").collect();
+    assert_eq!(repeated.len(), 3, "503 then two accepted effects after local completion loss");
+    assert!(repeated.iter().all(|r| *r == repeated[0]));
+    assert_wasm(&repeated[0].2, "B", &plan);
+    let wire = f.remote.wire.lock().unwrap();
+    let attempts: Vec<_> = wire.iter().filter(|r| r.0 == warehouse).collect();
+    assert_eq!(attempts.len(), 3);
+    assert!(attempts.iter().all(|r| *r == attempts[0]));
+}
