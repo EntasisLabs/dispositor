@@ -45,13 +45,15 @@ There is no automatic retention/GC, activation database, alternate module cache,
 or package resolver in this crate. The blob directory must be host-owned and
 not writable by untrusted tenants. Symlink blobs are rejected.
 
-Verified module bytes are copied to a private temporary directory **inside the
-store** because the SDK accepts paths, not an in-memory verified module handle.
+Verified module bytes are copied to a private temporary directory under
+the process temporary directory (`TMPDIR` on Unix) because the SDK accepts paths, not an in-memory verified module handle.
 The engine is local to the invocation and receives only those explicit paths.
 That avoids both shared path-based module-cache substitution and a race with a
 subsequent store mutation. Normal return, error and Rust unwinding remove the
 private staging directory; abort/crash can leave `invoke-*` directories. The host
 may clean orphan staging directories only after ensuring no invocations use them.
+The bundle store can be mounted read-only at runtime; the temporary directory
+must be writable by the runtime user and under trusted host control.
 No background sweep races active invocations. Each concurrent call has its own
 snapshot and Wasmer engine; the host must bound concurrency and account for its
 memory/CPU cost. This is not an optimized shared-engine design.

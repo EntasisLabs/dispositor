@@ -1,0 +1,15 @@
+services:
+  orders:
+    image: ${DISPOSITOR_IMAGE:?Set DISPOSITOR_IMAGE to the release digest reference}
+    command: [demo, orders, --json, --retain-ledger]
+    environment:
+      TMPDIR: /data
+    volumes:
+      - data:/data
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    network_mode: none
+volumes:
+  data:

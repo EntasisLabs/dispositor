@@ -223,7 +223,9 @@ and WASM bytes. Back up both plus the operator policy. Do not cross-wire this
 DB with `run-native-fixture`, delete live blobs, or run multiple owning hosts.
 There is no automatic plan or bundle garbage collection. After all consumers
 and publishers stop, an operator may remove orphan `invoke-*` staging dirs
-from the bundle root; do not remove `blobs/` or clean a running store.
+from the trusted process temporary directory (`TMPDIR`, or the system default),
+and from the bundle root for older versions. Runtime bundles can be read-only;
+do not remove `blobs/` or clean directories used by running invocations.
 
 Activation verifies the referenced closure before changing desired state. On a
 rejected startup declaration the host may resume only one verifiable retained
