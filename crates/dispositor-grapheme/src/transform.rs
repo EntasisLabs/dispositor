@@ -203,10 +203,11 @@ impl Transform for GraphemeTransform {
 
         // SDK accepts paths, not verified in-memory bytes. Snapshot the already
         // verified bytes into a private invocation directory before binding them.
+        // Keep snapshots outside the immutable store so read-only mounts work.
         // No shared mutable path/cache can silently select another generation.
         let staging = tempfile::Builder::new()
             .prefix("invoke-")
-            .tempdir_in(&self.store.root)
+            .tempdir()
             .map_err(storage)?;
         let mut bindings = Vec::new();
         let mut allowed = Vec::new();

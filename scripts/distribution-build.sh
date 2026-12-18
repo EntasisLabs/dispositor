@@ -34,6 +34,10 @@ for mapping in billing warehouse; do
   entry=ToBilling; [[ $mapping != warehouse ]] || entry=ToWarehouse
   "$stage/dispositord" bundle-publish "$stage/orders-demo/bundles" "$example/$mapping.gr" "$entry" projection emit "$work/guest/wasm32-wasip1/release/dispositor-example-projection.wasm" > "$stage/orders-demo/$mapping.json"
 done
+# Bundle publisher creates private 0600 blobs. Installed, reviewed assets must be
+# readable by an unprivileged runtime even when extraction is performed by root.
+find "$stage/orders-demo" -type d -exec chmod 755 {} +
+find "$stage/orders-demo" -type f -exec chmod 644 {} +
 cp distribution/INSTALL.md "$stage/README.md"
 {
   printf 'version=%s\ncommit=%s\nprofile=release\nplatform=%s\n' "$version" "$expected" "$platform"

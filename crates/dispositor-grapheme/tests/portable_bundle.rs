@@ -101,7 +101,18 @@ fn ships_and_executes_exact_rust_and_c_bundle_bytes() {
             transform: reference,
             payload: json!({"flags":[true,null,7],"name":" café "}),
         };
-        let result = adapter.invoke(invocation.clone()).unwrap();
+        // Runtime must not create invocation snapshots inside the immutable store.
+        #[cfg(unix)]
+        let original_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            let original = fs::metadata(imported.path()).unwrap().permissions();
+            fs::set_permissions(imported.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            original
+        };
+        let result = adapter.invoke(invocation.clone());
+        #[cfg(unix)]
+        fs::set_permissions(imported.path(), original_permissions).unwrap();
+        let result = result.unwrap();
         assert_eq!(result, expected);
         println!(
             "p02 {language}: bundle={manifest_hash} artifact={ARTIFACT_HASH} wasm={wasm_hash} output={result}"
