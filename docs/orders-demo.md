@@ -33,7 +33,7 @@ SHA and `SOURCE commit=... tree=...` in the recovery transcript); require a
 successful Linux job before merging. A PR head pass is not a synthetic merge
 result; main is tested again after integration. Under the run's Artifacts:
 
-- `linux-verification-<sha>` contains the recovery transcript (also attempted on failure).
+- `linux-verification-<sha>` contains the recovery transcript and available raw phase logs (also attempted on failure).
 - `linux-x86_64-candidate-<sha>` contains the archive, adjacent `.sha256`,
   `metadata.txt` (source/tree, lockfile fingerprints, profile, toolchain and
   platform), and `smoke.json`. This artifact is uploaded only after successful

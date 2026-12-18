@@ -44,8 +44,16 @@ jobs:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           mkdir -p "$RUNNER_TEMP/verification"
-          bash docs/linux-recovery-baseline.sh "$EXPECTED_SHA" 2>&1 | tee "$RUNNER_TEMP/verification/recovery.log"
+          rc=0
+          bash docs/linux-recovery-baseline.sh "$EXPECTED_SHA" 2>&1 | tee "$RUNNER_TEMP/verification/recovery.log" || rc=$?
           work=$(sed -n 's/^WORKDIR //p' "$RUNNER_TEMP/verification/recovery.log")
+          if [[ -n "$work" && -d "$work/logs" ]]; then
+            cp -r "$work/logs" "$RUNNER_TEMP/verification/"
+            if (( rc != 0 )) && [[ -f "$work/logs/workspace" ]]; then
+              grep -A 20 -B 4 -E "panicked at|FAILED|^failures:" "$work/logs/workspace" || true
+            fi
+          fi
+          (( rc == 0 )) || exit "$rc"
           test -d "$work/target/debug"
           printf 'CARGO_TARGET_DIR=%s/target\nCARGO_HOME=%s/cargo\n' "$work" "$work" >> "$GITHUB_ENV"
       - name: Build and smoke unpublished candidate
