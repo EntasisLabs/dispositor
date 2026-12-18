@@ -1626,6 +1626,7 @@ dependencies = [
  "dispositor-grpc",
  "dispositor-mllp",
  "dispositor-rabbitmq",
+ "hmac",
  "lapin",
  "reqwest 0.12.28",
  "rusqlite",

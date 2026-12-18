@@ -58,3 +58,5 @@ git diff --check
 `p03_live_http_policy_and_stasis_admission` exercises real host processes, a separate reader of the Stasis ledger, reviewed WASM and a blocked loopback destination. It tests unauthorized, throttled and overloaded requests with no enqueue; slow-body timeout, intake release, durable and duplicate acknowledgment before delivery, tenant A/B auth and buckets across single-route replacement, rejection/retention, and credential redaction. The P01 test still proves retained A/B execution after restart. SDK-level coverage exercises the admission lock deadline and stale revision without relying on a timing race. This does not establish multi-host quotas, exact-once delivery, or guest isolation.
 
 See [scoped outbound HTTPS](remote-https.md) for the separately opted-in compiled HTTP profile and its exact support boundary; this document describes the original loopback policy.
+
+For the separately opted-in, isolated HTTPS termination profile, see [signed webhooks](signed-webhooks.md).

@@ -1,6 +1,6 @@
 # Scoped outbound HTTPS (compiled HTTP profile)
 
-The default compiled `type: http` is still the literal loopback P04/P05 profile. Opt in **per endpoint** with `type: https` (not just by substituting an HTTPS URL) and an approved credential reference. This changes the retained plan's URL and authentication policy and therefore its revision. The management and webhook listener remain loopback. These settings do not authenticate inbound webhooks.
+The default compiled `type: http` is still the literal loopback P04/P05 profile. Opt in **per endpoint** with `type: https` (not just by substituting an HTTPS URL) and an approved credential reference. This changes the retained plan's URL and authentication policy and therefore its revision. The management and webhook listener remain loopback. These settings do not authenticate inbound webhooks; the separate [signed ingress profile](signed-webhooks.md) is opt-in.
 
 ```yaml
 scheduler:
@@ -55,7 +55,7 @@ TLS uses reqwest/rustls normal server certificate chain and name validation, wit
 | Native v1 HTTP docket (including destination mappings/demo) | Existing behavior | No scoped auth policy | Legacy HTTP/HTTPS URL behavior unchanged; not claimed as scoped profile |
 | P10 native TCP/MLLP, AMQP, gRPC | Existing behavior | Existing native policies | Literal-loopback only; no remote extension |
 
-The declaration binds an exact endpoint; the separately supplied scoped operator credential is its approval. Query pagination may change query values only; Link references are validated before staging and after restore, and the request is checked again before attaching auth. No arbitrary headers, Basic auth, OAuth token acquisition/refresh, signed ingress, mTLS, generic proxy or arbitrary remote protocol support. No external service compatibility claim is implied. HTTPS forwarding can coexist with an otherwise supported compiled HTTP loopback source/receiver; remote source can also use local forwarding. Native P10 ingress/egress behavior is unchanged.
+The declaration binds an exact endpoint; the separately supplied scoped operator credential is its approval. Query pagination may change query values only; Link references are validated before staging and after restore, and the request is checked again before attaching auth. No arbitrary headers, Basic auth, OAuth token acquisition/refresh, implicit signed ingress, mTLS, generic proxy or arbitrary remote protocol support. No external service compatibility claim is implied. HTTPS forwarding can coexist with an otherwise supported compiled HTTP loopback source/receiver; remote source can also use local forwarding. Native P10 ingress/egress behavior is unchanged.
 
 ## Threat model
 

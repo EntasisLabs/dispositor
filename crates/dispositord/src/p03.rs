@@ -2,6 +2,7 @@
 use super::{Sdk, Webhook};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -160,6 +161,7 @@ impl Slot {
 struct Intake {
     sdk: Sdk,
     gates: Arc<Mutex<Gates>>,
+    signed: bool,
 }
 
 fn reject(status: StatusCode, message: &'static str) -> Response {
@@ -187,6 +189,15 @@ async fn receive(
     request: Request,
 ) -> Response {
     let start = Instant::now();
+    if intake.signed
+        && !super::signed::route(
+            &tenant,
+            &integration,
+            request.uri().path_and_query().map_or("", |p| p.as_str()),
+        )
+    {
+        return reject(StatusCode::NOT_FOUND, "receiver not active");
+    }
     let Ok(plan) = intake.sdk.active(&tenant, &integration) else {
         return reject(StatusCode::NOT_FOUND, "receiver not active");
     };
@@ -242,30 +253,72 @@ async fn receive(
         }
     };
     let deadline = start + Duration::from_secs(u64::from(policy.processing.timeout_seconds));
-    let body = match timeout_at(deadline, Json::<Webhook>::from_request(request, &())).await {
-        Ok(Ok(Json(body))) => body,
-        // Do not echo parser errors or any request-derived data.
-        Ok(Err(error)) => return reject(error.status(), "invalid webhook body"),
-        Err(_) => {
+    let body = if intake.signed {
+        let headers = request.headers().clone();
+        if headers.contains_key(header::CONTENT_ENCODING)
+            || !unique_header(&headers, "content-type")
+                .is_some_and(|value| value == b"application/json")
+        {
             return reject(
-                StatusCode::REQUEST_TIMEOUT,
-                "request expired before admission",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected unencoded application/json",
             );
+        }
+        let bytes = match timeout_at(deadline, Bytes::from_request(request, &())).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return reject(error.status(), "invalid webhook body"),
+            Err(_) => {
+                return reject(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request expired before admission",
+                );
+            }
+        };
+        if super::signed::authenticate(&headers, tenant, &integration, &event_key, &bytes).is_none()
+        {
+            return reject(StatusCode::UNAUTHORIZED, "receiver authentication required");
+        }
+        match serde_json::from_slice::<Webhook>(&bytes) {
+            Ok(body) => body,
+            Err(_) => return reject(StatusCode::BAD_REQUEST, "invalid webhook body"),
+        }
+    } else {
+        match timeout_at(deadline, Json::<Webhook>::from_request(request, &())).await {
+            Ok(Ok(Json(body))) => body,
+            // Do not echo parser errors or any request-derived data.
+            Ok(Err(error)) => return reject(error.status(), "invalid webhook body"),
+            Err(_) => {
+                return reject(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request expired before admission",
+                );
+            }
         }
     };
     use ReceiverAdmissionError as Rejected;
-    match intake
-        .sdk
-        .submit_authorized_receiver(&plan, &event_key, &body.id, body.payload, deadline)
-        .await
-    {
+    let admitted = if intake.signed {
+        intake
+            .sdk
+            .submit_signed_receiver(&plan, &event_key, &body.id, body.payload, deadline)
+            .await
+    } else {
+        intake
+            .sdk
+            .submit_authorized_receiver(&plan, &event_key, &body.id, body.payload, deadline)
+            .await
+    };
+    match admitted {
         Ok(id) => (StatusCode::ACCEPTED, Json(json!({"job_id": id}))).into_response(),
         Err(Rejected::Inactive) => {
             reject(StatusCode::CONFLICT, "receiver changed before admission")
         }
         Err(Rejected::Invalid) => reject(
             StatusCode::BAD_REQUEST,
-            "invalid webhook identifiers or payload size",
+            if intake.signed {
+                "invalid webhook identifiers, payload or duplicate"
+            } else {
+                "invalid webhook identifiers or payload size"
+            },
         ),
         Err(Rejected::Deadline) => reject(
             StatusCode::REQUEST_TIMEOUT,
@@ -283,17 +336,17 @@ async fn receive(
     }
 }
 
-pub(super) fn router(sdk: Sdk) -> Router {
+pub(super) fn ingress_router(sdk: Sdk, signed: bool) -> Router {
     Router::new()
         .route("/webhooks/{tenant}/{integration}", post(receive))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(Intake {
-            sdk: sdk.clone(),
+            sdk,
             gates: Arc::default(),
+            signed,
         })
-        .merge(
-            Router::new()
-                .route("/inspect", get(super::inspect))
-                .with_state(sdk),
-        )
+}
+
+pub(super) fn router(sdk: Sdk) -> Router {
+    ingress_router(sdk.clone(), false).merge(super::management_router(sdk))
 }
