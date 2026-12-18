@@ -162,7 +162,8 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def scenario(binary, root, mode):
+def scenario(binary, root, mode, admission_binary=None):
+    admission_binary = admission_binary or binary
     work = root / mode
     work.mkdir(mode=0o700)
     original = work / "source.db"
@@ -175,7 +176,7 @@ def scenario(binary, root, mode):
                   "transform": {"entrypoint": "echo", "artifact_digest": "native-fixture"},
                   "destinations": [{"id": k, "url": f"http://127.0.0.1:{sink.port}/{k}"} for k in ("a", "b")]}
         docket.write_text(json.dumps(config))
-        with Daemon(binary, docket, original, work / "source.log", crash_on_stop=(mode == "restart")) as host:
+        with Daemon(admission_binary, docket, original, work / "source.log", crash_on_stop=(mode == "restart")) as host:
             status, result = request(host.addr, route, ingress_key)
             assert status == 202 and result.get("job_id"), (status, result)
             root_id = result["job_id"]
@@ -196,7 +197,17 @@ def scenario(binary, root, mode):
 
             before = eventually("A accepted and B has a persisted retry", pending, seconds=12)
             emit("LIVE_PENDING", mode=mode, jobs=before, sink=sink.events())
+        legacy = offline_inspect(admission_binary, original)
         stopped = jobs(offline_inspect(binary, original))
+        assert stopped == jobs(legacy), "pending jobs changed across binary upgrade"
+        assert all(item["kind"] != "mapping" for item in legacy["jobs"])
+        if admission_binary != binary:
+            with sqlite3.connect(original) as ledger:
+                retained = ledger.execute("SELECT revision FROM dispositor_active").fetchone()[0]
+            old = json.loads(subprocess.check_output([admission_binary, "plan", docket]))
+            new = json.loads(subprocess.check_output([binary, "plan", docket]))
+            assert old == new and old["revision"] == retained, (old, new, retained)
+            emit("LEGACY_COMPATIBILITY", revision=retained, admission_binary=str(admission_binary), pending_jobs=len(legacy["jobs"]))
         interrupted = stopped["b"]
         assert interrupted["id"] == before["b"]["id"], stopped
         assert interrupted["state"] in {"Enqueued", "Failed"}, stopped
@@ -254,6 +265,8 @@ def finish_on_term(_sig, _frame):
 if __name__ == "__main__":
     os.umask(0o077)
     signal.signal(signal.SIGTERM, finish_on_term)
-    binary, root = (Path(a).resolve(strict=True) for a in sys.argv[1:])
+    paths = [Path(a).resolve(strict=True) for a in sys.argv[1:]]
+    binary, root = paths[:2]
+    admission_binary = paths[2] if len(paths) == 3 else binary
     for mode in ("restart", "restore"):
-        scenario(binary, root, mode)
+        scenario(binary, root, mode, admission_binary)

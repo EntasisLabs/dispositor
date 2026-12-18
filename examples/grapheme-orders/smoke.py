@@ -38,6 +38,7 @@ def wait_for(process, action, description):
 @contextmanager
 def sink(retry_warehouse=False):
     deliveries = {"/billing": [], "/warehouse": []}
+    attempts = {"/billing": [], "/warehouse": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -49,9 +50,10 @@ def sink(retry_warehouse=False):
             # Capture the destination request as-is. No field mapping here.
             body = self.rfile.read(length)
             deliveries[self.path].append((key, body))
-            self.send_response(503 if retry_warehouse and self.path == "/warehouse"
-                               and len(deliveries[self.path]) == 1 else
-                               (200 if retry_warehouse else 204))
+            status = (503 if retry_warehouse and self.path == "/warehouse"
+                      and len(deliveries[self.path]) == 1 else (200 if retry_warehouse else 204))
+            attempts[self.path].append((dict(self.headers.items()), status))
+            self.send_response(status)
             self.end_headers()
 
         def log_message(self, *_):
@@ -61,7 +63,7 @@ def sink(retry_warehouse=False):
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", deliveries
+            yield f"http://127.0.0.1:{server.server_port}", deliveries, attempts
         finally:
             server.shutdown()
             worker.join()
@@ -140,7 +142,7 @@ def run_mapping(daemon, guest, work, destination, query, sink_url, deliveries):
                     process.wait()
 
 
-def run_orders(daemon, guest, work, sink_url, deliveries, duplicate=False):
+def run_orders(daemon, guest, work, sink_url, deliveries, attempts, duplicate=False):
     store = work / "bundles"
     references = {}
     policy = {}
@@ -210,8 +212,14 @@ def run_orders(daemon, guest, work, sink_url, deliveries, duplicate=False):
                 assert len(set(seen)) == 1, seen  # exact body bytes AND delivery key
                 key, body = seen[0]
                 assert json.dumps(json.loads(body), sort_keys=True) == json.dumps(expected, sort_keys=True), body
+                headers = attempts[f"/{destination}"]
+                statuses = [status for _, status in headers]
+                assert statuses == ([200] if destination == "billing" else [503, 200]), statuses
+                assert all(h.get("X-Correlation-Id", h.get("x-correlation-id")) == root for h, _ in headers), headers
+                delivery = next(j for j in jobs if j["kind"] == "delivery" and j["destination"] == destination)
+                assert delivery["id"] == key and delivery["completed_attempts"] == count, delivery
                 keys.add(key)
-                print(f"run={root} destination={destination} attempts={count} unique_keys=1 body={body.decode()}", flush=True)
+                print(f"run={root} destination={destination} attempts={count} statuses={statuses} unique_keys=1 body={body.decode()}", flush=True)
             assert len(keys) == 2
             if duplicate:
                 print("duplicate admission returned original job; no added work", flush=True)
@@ -236,10 +244,10 @@ def main():
     args = parser.parse_args()
     if args.one_docket:
         for duplicate in [False, True]:
-            with tempfile.TemporaryDirectory(prefix="dispositor-orders-") as directory, sink(True) as (url, seen):
-                run_orders(args.daemon.resolve(), args.guest.resolve(), Path(directory), url, seen, duplicate)
+            with tempfile.TemporaryDirectory(prefix="dispositor-orders-") as directory, sink(True) as (url, seen, attempts):
+                run_orders(args.daemon.resolve(), args.guest.resolve(), Path(directory), url, seen, attempts, duplicate)
         return
-    with tempfile.TemporaryDirectory(prefix="dispositor-orders-") as directory, sink() as (url, seen):
+    with tempfile.TemporaryDirectory(prefix="dispositor-orders-") as directory, sink() as (url, seen, _attempts):
         for destination, query in [("billing", "ToBilling"), ("warehouse", "ToWarehouse")]:
             run_mapping(args.daemon.resolve(), args.guest.resolve(), Path(directory),
                         destination, query, url, seen[f"/{destination}"])

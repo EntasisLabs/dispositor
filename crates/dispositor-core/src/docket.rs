@@ -329,6 +329,22 @@ mod tests {
     use super::*;
     const YAML: &str = "version: 1\ntenant: fixture\nintegration: sample\nwebhook: true\ntransform: {entrypoint: echo, artifact_digest: native-v1}\ndestinations: [{id: a, url: 'http://127.0.0.1/a'}]\n";
     #[test]
+    fn baseline_canonical_and_destination_override_validation() {
+        let canonical = r#"{"version":1,"tenant":"fixture","integration":"sample","transform":{"entrypoint":"echo","artifact_digest":"native-v1"},"poll":null,"webhook":true,"destinations":[{"id":"a","url":"http://127.0.0.1/a"}]}"#;
+        let plan = compile_yaml(YAML).unwrap();
+        assert_eq!(plan.canonical_json(), canonical);
+        assert_eq!(plan.revision().0, "sha256:ef5393c5de395f92cedf4ee22cee3c45c9fc2a6199b0716ced8d51ea01feb170");
+        assert_eq!(decode_retained(canonical).unwrap().revision(), plan.revision());
+        let override_yaml = YAML.replace("url: 'http://127.0.0.1/a'", "url: 'http://127.0.0.1/a', transform: {entrypoint: echo, artifact_digest: override-v1}");
+        let mapped = compile_yaml(&override_yaml).unwrap();
+        assert_ne!(mapped.revision(), plan.revision());
+        assert_eq!(decode_retained(&mapped.canonical_json()).unwrap().revision(), mapped.revision());
+        assert!(compile_yaml(&override_yaml.replace(", artifact_digest: override-v1", "")).is_err());
+        assert!(compile_yaml(&override_yaml.replace("entrypoint: echo, artifact_digest: override-v1", "entrypoint: '', artifact_digest: override-v1")).is_err());
+        assert!(crate::keryx::validate_receiver_plan(&mapped).is_err());
+        assert!(crate::keryx::validate_poller_plan(&mapped).is_err());
+    }
+    #[test]
     fn canonical_revision_and_strict_validation() {
         let a = compile_yaml(YAML).unwrap();
         let b = compile_yaml(&format!("# comment\n{YAML}")).unwrap();
