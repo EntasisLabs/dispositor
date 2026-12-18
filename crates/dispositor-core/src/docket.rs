@@ -56,6 +56,8 @@ pub struct HttpPoll {
 pub struct HttpDestination {
     pub id: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<TransformRef>,
 }
 
 /// Constructed only by validation. Revision hashes canonical, default-expanded JSON.
@@ -99,6 +101,9 @@ impl IntegrationPlan {
     }
     pub fn native_destinations(&self) -> &BTreeMap<String, native::Delivery> {
         &self.native.destinations
+    }
+    pub fn has_destination_transforms(&self) -> bool {
+        self.docket.destinations.iter().any(|d| d.transform.is_some())
     }
     pub fn destination_count(&self) -> usize {
         self.docket.destinations.len() + self.native.destinations.len()
@@ -153,6 +158,9 @@ impl IntegrationPlan {
         Ok(self)
     }
     fn validate_compiled_shape(&self) -> Result<(), String> {
+        if self.has_destination_transforms() {
+            return Err("destination transforms require a native v1 HTTP docket".into());
+        }
         if self.http_source.is_some() {
             crate::keryx::validate_poller_plan(self)
         } else {
@@ -285,7 +293,15 @@ pub(crate) fn compile_transports(
     if !(1..=16).contains(&(docket.destinations.len() + native.destinations.len())) {
         return Err("destination count must be 1..16".into());
     }
+    if !native.is_empty() && docket.destinations.iter().any(|d| d.transform.is_some()) {
+        return Err("destination transforms require a native v1 HTTP docket".into());
+    }
     for d in &docket.destinations {
+        if let Some(reference) = &d.transform {
+            if !valid_id(&reference.entrypoint) || !valid_id(&reference.artifact_digest) {
+                return Err("invalid pinned destination transform reference".into());
+            }
+        }
         if !valid_id(&d.id) || !ids.insert(&d.id) || !url(&d.url) {
             return Err("invalid or duplicate destination".into());
         }

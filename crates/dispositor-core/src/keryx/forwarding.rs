@@ -163,6 +163,7 @@ pub(super) fn lower(
         HttpDestination {
             id: name.clone(),
             url: url.to_owned(),
+            transform: None,
         },
         policy,
     ))
