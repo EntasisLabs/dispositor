@@ -137,7 +137,9 @@ impl IntegrationPlan {
             return Err("forwarding policy without matching destination".into());
         }
         self.http_forwarding = policies;
-        self.validate_compiled_shape()?;
+        if !self.has_destination_transforms() || !self.http_forwarding.is_empty() {
+            self.validate_compiled_shape()?;
+        }
 
         self.rehash()?;
         Ok(self)

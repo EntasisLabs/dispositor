@@ -52,7 +52,7 @@ def sink(retry_warehouse=False):
             deliveries[self.path].append((key, body))
             status = (503 if retry_warehouse and self.path == "/warehouse"
                       and len(deliveries[self.path]) == 1 else (200 if retry_warehouse else 204))
-            attempts[self.path].append((dict(self.headers.items()), status))
+            attempts[self.path].append(({k.lower(): v for k, v in self.headers.items()}, status))
             self.send_response(status)
             self.end_headers()
 

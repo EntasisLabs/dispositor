@@ -435,13 +435,13 @@ async fn destination_mapping_handoff_crash_and_saved_delivery_after_bundle_remov
     let jobs = sdk.inspect().await.unwrap().jobs;
     assert_eq!(jobs.len(), 3);
     let first = jobs.iter().find(|j| j.kind.as_deref() == Some("mapping")).unwrap();
-    // Inject for both mapping IDs, so whichever is claimed first is fenced.
+    // Fence the selected mapping ID.
     abort_completion(&sdk, &first.id);
     // Stasis ordering for equally scheduled children is not part of the contract;
     // force the sibling to be scheduled later so the fault is deterministic.
     let other = jobs.iter().find(|j| j.kind.as_deref() == Some("mapping") && j.id != first.id).unwrap();
     let mut sibling = sdk.engine.rt.job_store.get(&other.id).await.unwrap().unwrap();
-    sibling.scheduled_at = chrono::Utc::now() + chrono::Duration::seconds(20);
+    sibling.scheduled_at = chrono::Utc::now() + chrono::Duration::seconds(5);
     sdk.engine.rt.job_store.save(sibling).await.unwrap();
     drop(sdk);
     crash_worker_with_bundles(&path, true, Some(&root)).await;
@@ -462,15 +462,20 @@ async fn destination_mapping_handoff_crash_and_saved_delivery_after_bundle_remov
                 break j.id.clone();
             }
         }
-        assert!(tokio::time::Instant::now() < deadline);
+        assert!(tokio::time::Instant::now() < deadline, "{jobs:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     };
     // Remove the pinned override only after successful mapping publication; the new
     // active docket needs only A, so a daemon restart can validate and reopen intake.
     sdk.activate_yaml(&docket(&f.base, &a, false)).await.unwrap();
     delete_manifest(&root, &b);
+    let due = sdk.engine.rt.job_store.get(&warehouse).await.unwrap().unwrap().scheduled_at;
+    // Recovery clock is 60 seconds ahead; reset this test job to actual wall time.
     let mut delivery = sdk.engine.rt.job_store.get(&warehouse).await.unwrap().unwrap();
-    delivery.scheduled_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    delivery.scheduled_at = due - chrono::Duration::seconds(60);
+    let due = delivery.scheduled_at;
     sdk.engine.rt.job_store.save(delivery).await.unwrap();
+    if let Ok(wait) = (due - chrono::Utc::now()).to_std() { tokio::time::sleep(wait + Duration::from_millis(10)).await; }
     abort_completion(&sdk, &warehouse);
     drop(sdk);
     crash_worker_with_bundles(&path, true, Some(&root)).await;

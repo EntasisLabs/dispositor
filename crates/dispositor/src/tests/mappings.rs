@@ -118,10 +118,8 @@ async fn destination_mapping_desired_cutover_cancel_and_poll() {
     sdk.resume_desired().await.unwrap();
     let jobs = sdk.inspect().await.unwrap().jobs;
     assert_eq!(jobs.iter().filter(|j| j.run.as_deref() == Some(canceled.as_str()) && j.state == "Canceled" && j.kind.as_deref() == Some("mapping")).count(), 2);
-    let mut schedule = sdk.engine.rt.recurring_store.list().await.unwrap().into_iter().find(|s| s.enabled).unwrap();
-    schedule.next_run_at = chrono::Utc::now() - chrono::Duration::seconds(1);
-    sdk.engine.rt.recurring_store.save(schedule).await.unwrap();
-    assert_eq!(sdk.tick().await.unwrap(), 1);
+    let poll = sdk.poll("fixture", "sample", "orders-poll").await.unwrap();
+    assert_eq!(sdk.poll("fixture", "sample", "orders-poll").await.unwrap(), poll);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         for _ in 0..8 { sdk.process_once("poll").await.unwrap(); }
