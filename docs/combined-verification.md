@@ -63,9 +63,9 @@ of the last guarded run: 12,608,612 KiB free, 940,368 KiB target.
 
 ## Remaining limits
 
-- **Linux execution was not run.** A read-only preflight reached the Linux
+- **Linux execution was not run for this historical M1 candidate.** A read-only preflight reached the Linux
   runner, but found no existing Dispositor checkout at `~/entasis/dispositor`.
-  No checkout or toolchain was provisioned. Use the identical checked-in
+  No checkout or toolchain was provisioned for that run. For current verification use the [Linux recovery runbook](linux-recovery-baseline.md). Use the identical checked-in
   fixture bytes on a prepared Linux runner; digest checks are not proof of
   runtime portability.
 - **Trusted modules only.** The pinned WASM backend has no hard per-call CPU,

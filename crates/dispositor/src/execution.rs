@@ -151,9 +151,10 @@ pub(crate) struct Record {
 fn compiled_page_id(revision: &str, run: &str, page: u32) -> String {
     key(&["compiled-page", revision, run, &page.to_string()])
 }
-// Locked Stasis c40adec store_runtime::materialize_recurring. `scheduled_at`
-// is mutable under deferral/retry; the occurrence's enqueue key is not.
+// Retained pre-0.18 jobs encode materialization time in their identity.
+// For new jobs the key holds the nominal slot, so prefer the enqueue anchor.
 fn creation_time(
+    engine: &Engine,
     revision: &str,
     job: &stasis::domain::runtime::job::Job,
 ) -> JobResult<chrono::DateTime<chrono::Utc>> {
@@ -170,6 +171,12 @@ fn creation_time(
     if suffix != seconds.to_string() {
         return Err(invalid());
     }
+    let anchor_ns: Option<i64> = engine.rt.job_store.session().query_opt(
+        "SELECT materialized_ns FROM dispositor_date_anchor WHERE job_id=?1",
+        [&job.id],
+        |row| row.get(0),
+    )?;
+    let seconds = anchor_ns.map_or(seconds, |ns| ns.div_euclid(1_000_000_000));
     chrono::DateTime::from_timestamp_secs(seconds).ok_or_else(invalid)
 }
 fn fatal(s: &str) -> JobConsumeError {
@@ -177,6 +184,15 @@ fn fatal(s: &str) -> JobConsumeError {
 }
 fn retry(s: &str) -> JobConsumeError {
     JobConsumeError::retry_after(Duration::from_millis(200), s)
+}
+
+fn declared_retry(policy: &Retry, attempt: u32, message: &str) -> JobConsumeError {
+    // Stasis 0.18 applies full jitter to implicit backoff. Preserve the
+    // declared delivery delay with its durable, explicit retry-after mechanism.
+    let delay = u64::from(policy.initial_delay_seconds)
+        .saturating_mul(2_u64.saturating_pow(attempt.saturating_sub(1)))
+        .min(u64::from(policy.max_delay_seconds));
+    JobConsumeError::retry_after(Duration::from_secs(delay), message)
 }
 
 impl Engine {
@@ -445,7 +461,7 @@ impl Engine {
                             .await?
                             .ok_or_else(|| fatal("missing date-window occurrence"))?;
                         policy
-                            .lookback(creation_time(&revision, &job)?)
+                            .lookback(creation_time(engine, &revision, &job)?)
                             .map_err(fatal)?
                     }
                 };
@@ -550,7 +566,12 @@ impl Engine {
                     })
                     .transpose()
                     .map_err(fatal)?;
-                if engine.pending().await? + poll.max_records_per_page + 1
+                // Poll control jobs cannot drain until a page is allowed to
+                // expand. They count against intake, not against the downstream
+                // budget. Records/enrichment/deliveries can drain on their own.
+                if engine
+                    .pending_downstream()?
+                    .saturating_add(poll.max_records_per_page)
                     > engine.options.max_pending
                 {
                     return Err(JobConsumeError::Deferred {
@@ -748,7 +769,11 @@ impl Engine {
                         })
                         .await;
                     return settle_delivery(outcome, &destination, |message| {
-                        JobConsumeError::retry(message)
+                        if let Some(policy) = delivery.retry.as_ref() {
+                            declared_retry(policy, ctx.attempt, message)
+                        } else {
+                            JobConsumeError::retry(message)
+                        }
                     });
                 }
                 let dest = d
@@ -772,8 +797,8 @@ impl Engine {
                 };
                 let policy = plan.http_forwarding(&dest.id);
                 let retry_delivery = |message: &str| {
-                    if policy.is_some_and(|p| p.retry.is_some()) {
-                        JobConsumeError::retry(message)
+                    if let Some(r) = policy.and_then(|p| p.retry.as_ref()) {
+                        declared_retry(r, ctx.attempt, message)
                     } else {
                         retry(message)
                     }
@@ -849,8 +874,7 @@ fn settle_delivery(
     }
 }
 
-// Renew Stasis authority while awaiting bounded transport or a native transform.
-// No private lease state or retry mechanism is maintained in Dispositor.
+// Stasis renews the grant during handlers and fences completion.
 #[async_trait::async_trait]
 impl JobConsumer<Work> for std::sync::Weak<Engine> {
     async fn consume(&self, work: Work, ctx: JobContext) -> JobResult<Value> {
@@ -867,17 +891,10 @@ impl JobConsumer<Work> for std::sync::Weak<Engine> {
             return Err(fatal("retired docket revision"));
         }
         let mut cancellation = ctx.cancellation.clone();
-        let execution = engine.execute(work, ctx.clone());
-        tokio::pin!(execution);
-        loop {
-            tokio::select! {
-                biased;
-                _=async { let _ = cancellation.wait_for(|canceled| *canceled).await; }=>return Err(fatal("execution canceled")),
-                result=&mut execution=>return result,
-                _=tokio::time::sleep(Duration::from_secs(10))=>{
-                    ctx.heartbeat().await.map_err(|_|retry("execution authority renewal failed"))?;
-                }
-            }
+        tokio::select! {
+            biased;
+            _ = cancellation.wait_for(|canceled| *canceled) => Err(JobConsumeError::Cancelled),
+            result = engine.execute(work, ctx) => result,
         }
     }
 }

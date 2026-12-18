@@ -640,3 +640,192 @@ async fn sqlite_crash_resumes_first_unfinished_page_and_preserves_effects() {
         }
     }
 }
+
+#[tokio::test]
+async fn stasis_recurring_cadence_failure_reopens_without_duplicate_lineage() {
+    let http = Loopback::bind().await;
+    http.queue([linked("same-record", &[]), linked("same-record", &[])]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = db(&dir);
+    let clock = Arc::new(ManualClock(EPOCH.into()));
+    let sdk = open(&path, clock.clone());
+    let plan = compile(&http.base, "/poll", LINK, false).unwrap();
+    sdk.activate_keryx_poller(&plan, true).await.unwrap();
+    let schedule = sdk
+        .engine
+        .rt
+        .recurring_store
+        .list()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    // Reject the cadence write after the occurrence insert in the same transaction.
+    sdk.engine
+        .rt
+        .job_store
+        .session()
+        .execute(
+            "CREATE TRIGGER fail_cadence BEFORE UPDATE ON runtime_recurring
+         WHEN new.next_run_at != old.next_run_at
+         BEGIN SELECT RAISE(ABORT, 'injected cadence write failure'); END",
+            [],
+        )
+        .unwrap();
+    clock.set(60);
+    assert!(sdk.tick().await.is_err());
+    assert!(sdk.inspect().await.unwrap().jobs.is_empty());
+    assert_eq!(
+        sdk.engine.rt.recurring_store.list().await.unwrap()[0].next_run_at,
+        schedule.next_run_at
+    );
+    drop(sdk);
+
+    let sdk = open(&path, clock.clone());
+    assert!(sdk.inspect().await.unwrap().jobs.is_empty());
+    sdk.engine
+        .rt
+        .job_store
+        .session()
+        .execute("DROP TRIGGER fail_cadence", [])
+        .unwrap();
+    clock.set(91); // Past the lease TTL, but still inside the original slot.
+    assert_eq!(sdk.tick().await.unwrap(), 1);
+    drain(&sdk).await;
+    let (first_root, first_key) = assert_scheduled_lineages(&sdk, &http, &plan, 1).await;
+
+    assert_eq!(sdk.tick().await.unwrap(), 0);
+    drain(&sdk).await;
+    assert_scheduled_lineages(&sdk, &http, &plan, 1).await;
+
+    clock.set(120);
+    assert_eq!(sdk.tick().await.unwrap(), 1);
+    drain(&sdk).await;
+    let (next_root, next_key) = assert_scheduled_lineages(&sdk, &http, &plan, 2).await;
+    assert_ne!(first_root, next_root);
+    assert_ne!(first_key, next_key);
+}
+
+// Match actual HTTP Idempotency-Key headers back to retained Dispositor jobs.
+async fn assert_scheduled_lineages(
+    sdk: &Sdk,
+    http: &Loopback,
+    plan: &IntegrationPlan,
+    count: usize,
+) -> (String, String) {
+    let jobs = sdk.inspect().await.unwrap().jobs;
+    assert_eq!(jobs.len(), count * 3); // One page, record, and delivery per slot.
+    assert!(jobs.iter().all(|j| j.state == "Succeeded"));
+    let roots: Vec<_> = jobs
+        .iter()
+        .filter(|j| j.kind.as_deref() == Some("page"))
+        .collect();
+    let posts = http.wire.posts.lock().unwrap();
+    assert_eq!(roots.len(), count);
+    assert_eq!(posts.len(), count);
+    let identities: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            let revision = &plan.revision().0;
+            let record = crate::sdk::key(&["record", revision, &root.id, "same-record"]);
+            let delivery = crate::sdk::key(&[
+                "delivery",
+                "fixture",
+                "sample",
+                revision,
+                &root.id,
+                "same-record",
+                "sink",
+            ]);
+            assert!(
+                jobs.iter()
+                    .any(|j| j.id == record && j.kind.as_deref() == Some("record"))
+            );
+            assert!(
+                jobs.iter()
+                    .any(|j| j.id == delivery && j.kind.as_deref() == Some("delivery"))
+            );
+            assert_eq!(posts.iter().filter(|(key, _)| key == &delivery).count(), 1);
+            (root.id.clone(), delivery)
+        })
+        .collect();
+    identities
+        .into_iter()
+        .find(|(_, key)| key == &posts.last().unwrap().0)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn legacy_recurring_evidence_survives_projection_disable_and_reenable() {
+    let http = Loopback::bind().await;
+    http.queue([linked("same-record", &[])]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = db(&dir);
+    let clock = Arc::new(ManualClock(EPOCH.into()));
+    let plan = compile(&http.base, "/poll", LINK, false).unwrap();
+    let sdk = open(&path, clock.clone());
+    sdk.replace_desired(std::slice::from_ref(&plan), Retirement::Drain)
+        .await
+        .unwrap();
+    sdk.resume_desired().await.unwrap();
+    clock.set(60);
+    assert_eq!(sdk.tick().await.unwrap(), 1);
+    drain(&sdk).await;
+    let identity = assert_scheduled_lineages(&sdk, &http, &plan, 1).await;
+
+    // Recreate the old split-write scheduler's persisted lease at the next due
+    // slot. The previous successful occurrence has already set last_run_at.
+    clock.set(120);
+    let legacy = sdk
+        .engine
+        .rt
+        .recurring_store
+        .lease_due(sdk.engine.rt.clock().now(), "old-dispositor", 30)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(legacy.last_run_at.unwrap().timestamp(), EPOCH + 60);
+    assert_eq!(legacy.next_run_at.timestamp(), EPOCH + 120);
+    assert_eq!(legacy.lease_expires_at.unwrap().timestamp(), EPOCH + 150);
+    drop(sdk);
+
+    let sdk = open(&path, clock.clone());
+    let check_projection = async |enabled| {
+        let current = sdk
+            .engine
+            .rt
+            .recurring_store
+            .list()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(current.id, legacy.id);
+        assert_eq!(current.enabled, enabled);
+        assert_eq!(current.last_run_at, legacy.last_run_at);
+        assert_eq!(current.next_run_at, legacy.next_run_at);
+        assert_eq!(current.lease_owner, legacy.lease_owner);
+        assert_eq!(current.lease_expires_at, legacy.lease_expires_at);
+    };
+    sdk.resume_desired().await.unwrap();
+    check_projection(true).await;
+    assert_eq!(sdk.tick().await.unwrap(), 0); // Lease has not expired.
+    sdk.replace_desired(&[], Retirement::Drain).await.unwrap();
+    sdk.reconcile_schedules().await.unwrap();
+    check_projection(false).await;
+    clock.set(181); // A normal reactivation would skip the old due slot.
+    assert_eq!(sdk.tick().await.unwrap(), 0); // Disabled, even after expiry.
+    sdk.replace_desired(std::slice::from_ref(&plan), Retirement::Drain)
+        .await
+        .unwrap();
+    sdk.resume_desired().await.unwrap();
+    check_projection(true).await;
+    let err = sdk.tick().await.unwrap_err();
+    assert!(err.to_string().contains("unresolved legacy lease"), "{err}");
+    check_projection(true).await;
+    assert_eq!(
+        assert_scheduled_lineages(&sdk, &http, &plan, 1).await,
+        identity
+    );
+}

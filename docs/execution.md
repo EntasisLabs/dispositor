@@ -2,7 +2,7 @@
 
 The seeded engine-neutral transform contract is unchanged. `dispositor-core::docket`
 adds a strict version-one YAML model and immutable `IntegrationPlan`. Stasis is
-pinned at `c40adec2007c5dacf4fc46151d63f7e514195349`, package `stasis-rs`,
+pinned to crates.io `stasis-rs = "=0.18.0"`,
 `default-features = false`, `features = ["sqlite"]`. Its Grapheme integration is
 not enabled. The standalone host instead uses the independently pinned Grapheme
 bridge for its default `run` mode.
@@ -132,8 +132,10 @@ and observes two accepted requests for one logical delivery key.
 - Default intake high-watermark is 10,000 pending jobs, enforced for webhook/manual
   poll intake and scheduler ticks. It is **not** a strict total job cap: already
   admitted records may expand into at most 16 delivery children, and concurrent
-  bounded page handoffs can overshoot the high-watermark. Page backpressure defers
-  via Stasis without spending retry attempts. This slice does not claim tenant
+  bounded page handoffs can overshoot the high-watermark. Page backpressure
+  budgets against downstream work only: queued poll roots and continuations
+  still count against intake, but cannot block one another from expanding.
+  Deferral uses Stasis without spending retry attempts. This slice does not claim tenant
   fair queuing or cross-process admission reservations.
 - Each page is at most 100 records (below Stasis's 128 staged-effects limit), each
   run at most 100 pages, and each record at most 16 destinations. Default HTTP/body
@@ -240,3 +242,11 @@ steps/depth, but the pinned backend cannot enforce hard per-call WASM
 CPU/deadline, memory or output quotas. A blocking call cannot be force-preempted.
 This is a **trusted-module-only** deployment, not hostile code isolation; see
 [adapter limits](../crates/dispositor-grapheme/README.md).
+
+### Stasis SQLite upgrade
+
+[Stasis 0.18.0](https://crates.io/crates/stasis-rs/0.18.0) replaces the Git pin, brings `rusqlite` 0.43, and keys recurring fires by the nominal slot rather than the scheduler wake time. The earlier v0.15.0 → v0.17.1 SQLite upgrade from schema 4 to 6 was verified on a disposable ledger: migrations 5 and 6 add poison and handler-step tables, and the ledger retained its active revision, recurring row, job IDs, admission replay, and in-flight retry's wire key.
+
+Before upgrading, **quiesce every old scheduler, worker, and ingress process** using the ledger and take a consistent offline SQLite backup. Reconcile any retained legacy recurring leases and ambiguous pending slots before resuming scheduling. Review durable roots and delivery evidence against the retained schedule and destination records: a lease alone cannot tell you whether the old scheduler published the root, and lease expiry is not permission to replay. If you cannot resolve a slot, keep the affected schedule stopped. Dispositor preserves `last_run_at`, the lease markers and the ambiguous due slot through projection, disable and re-enable; once due with an expired legacy lease, Stasis reports an unresolved lease instead of inserting a replacement root. Do not clear leases blindly, rewrite old identities, or replay deliveries solely because a scheduler error was reported.
+
+The release makes **new** SQLite materialization atomic; it does not repair historical partial or duplicate occurrences, undo past effects, or provide exactly-once remote delivery. For current Linux verification, including a same-host offline backup/restore drill, see the [Linux recovery runbook](linux-recovery-baseline.md). Downgrade is unverified. Keep the pre-upgrade backup and plan how to reconcile any post-upgrade effects before restoring it; do not run the old binary against the upgraded ledger as a rollback procedure.

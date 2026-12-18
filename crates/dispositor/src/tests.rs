@@ -46,9 +46,10 @@ async fn poll(
 ) -> Json<Value> {
     r.polls.fetch_add(1, Ordering::SeqCst);
     let second = q.get("cursor").map(String::as_str) == Some("page-2");
-    let start = if second { 50 } else { 0 };
+    let limit = if q.get("small").is_some() { 10 } else { 50 };
+    let start = if second { limit } else { 0 };
     Json(
-        json!({"records":(start..start+50).map(|i|json!({"id":i.to_string(),"payload":{"id":i,"private":"never-in-inspection"}})).collect::<Vec<_>>(),"next_cursor":if second {None} else {Some("page-2")}}),
+        json!({"records":(start..start+limit).map(|i|json!({"id":i.to_string(),"payload":{"id":i,"private":"never-in-inspection"}})).collect::<Vec<_>>(),"next_cursor":if second {None} else {Some("page-2")}}),
     )
 }
 #[allow(deprecated)] // Keep fixture compatible with Rust versions predating try_update.
@@ -736,3 +737,55 @@ fn consumer_registration_does_not_keep_database_engine_alive() {
 #[cfg(feature = "grapheme")]
 mod combined;
 mod p05;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn minimum_capacity_drains_both_roots_and_continuations_after_reopen() {
+    let f = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = db(&dir);
+    let open = || {
+        let sdk = Sdk::open(
+            &path,
+            Options {
+                max_pending: 12,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        echo(&sdk, "A");
+        sdk
+    };
+    let mut docket: Value = serde_json::from_str(&yaml(&f.base, "A", true)).unwrap();
+    docket["poll"]["max_records_per_page"] = json!(10);
+    docket["poll"]["url"] = json!(format!("{}/poll?small=1", f.base));
+    let sdk = open();
+    sdk.activate_yaml(&docket.to_string()).await.unwrap();
+    let a = sdk.poll("fixture", "sample", "first-run").await.unwrap();
+    let b = sdk.poll("fixture", "sample", "second-run").await.unwrap();
+    assert_ne!(a, b);
+    sdk.process_once("initial").await.unwrap();
+    assert_eq!(f.remote.polls.load(Ordering::SeqCst), 1);
+    drop(sdk);
+    let sdk = open();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (left, right) = tokio::join!(sdk.process_once("left"), sdk.process_once("right"));
+            if left.unwrap().is_none() && right.unwrap().is_none() {
+                if sdk.engine.pending_intake().unwrap() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    })
+    .await
+    .expect("both admitted runs must drain");
+    let jobs = sdk.inspect().await.unwrap().jobs;
+    for run in [&a, &b] {
+        let lineage: Vec<_> = jobs.iter().filter(|j| &j.correlation == run).collect();
+        assert_eq!(lineage.len(), 62);
+        assert!(lineage.iter().all(|j| j.state == "Succeeded"));
+    }
+    assert_eq!(f.remote.polls.load(Ordering::SeqCst), 4);
+    assert_eq!(f.remote.requests.lock().unwrap().len(), 80);
+}

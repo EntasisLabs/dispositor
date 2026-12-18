@@ -737,3 +737,367 @@ async fn p11_desired_native_and_http_cutover_rejection_and_restart() {
     assert_eq!(receive_http(&restarted, "three", "rollback").await, 404);
     eventual(async || mllp("rollback").await).await;
 }
+
+async fn admit_mllp(addr: SocketAddr, control: &str) -> bool {
+    let Ok(mut socket) = TcpStream::connect(addr).await else {
+        return false;
+    };
+    if socket
+        .write_all(&frame(&MESSAGE.replace("original", control)))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    read_frame(&mut socket)
+        .await
+        .is_some_and(|ack| ack.contains(&format!("MSA|AA|{control}")))
+}
+
+#[tokio::test]
+async fn dedicated_receiver_retries_occupied_port_after_startup_fallback() {
+    let fixture = Fixture::new();
+    let a = free();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = occupied.local_addr().unwrap();
+    let dest = target("sink", "tcp", "mllp", free());
+    let declaration = |addr| {
+        receiver(
+            "tcp",
+            "mllp",
+            addr,
+            ", peer_ip: 127.0.0.1, peer_id: fixture-peer",
+        )
+    };
+    fixture.write(&declaration(a), &dest);
+    let (host, _) = fixture.start(fixture.run()).await;
+    eventual(async || admit_mllp(a, "before").await.then_some(())).await;
+    let sdk = fixture.ledger();
+    let old = sdk.inspect().await.unwrap().active[0].2.clone();
+    drop(host);
+    fixture.write(&declaration(b), &dest);
+    let (_host, _) = fixture.start(fixture.run()).await;
+    assert_eq!(sdk.inspect().await.unwrap().active[0].2, old);
+    assert!(admit_mllp(a, "fallback").await);
+    drop(occupied);
+    eventual(async || admit_mllp(b, "replacement").await.then_some(())).await;
+    assert_ne!(sdk.inspect().await.unwrap().active[0].2, old);
+    assert!(!admit_mllp(a, "stale").await);
+}
+
+#[tokio::test]
+async fn committed_receiver_accepts_during_schedule_failure_and_recovers_without_edit() {
+    let fixture = Fixture::new();
+    let a = free();
+    let b = free();
+    let dest = target("sink", "tcp", "mllp", free());
+    let declaration = |addr| {
+        receiver(
+            "tcp",
+            "mllp",
+            addr,
+            ", peer_ip: 127.0.0.1, peer_id: fixture-peer",
+        )
+    };
+    fixture.write(&declaration(a), &dest);
+    let (_host, _) = fixture.start(fixture.run()).await;
+    assert!(admit_mllp(a, "before").await);
+    let sdk = fixture.ledger();
+    let old = sdk.inspect().await.unwrap().active[0].2.clone();
+    let db = rusqlite::Connection::open(fixture.dir.path().join("db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    // Only Stasis schedule projection reads this table; registry and durable
+    // receiver admission still commit normally.
+    db.execute_batch("ALTER TABLE runtime_recurring RENAME TO unavailable_recurring")
+        .unwrap();
+    fixture.write(&declaration(b), &dest);
+    eventual(async || admit_mllp(b, "after-cutover").await.then_some(())).await;
+    assert_ne!(sdk.inspect().await.unwrap().active[0].2, old);
+    assert!(!admit_mllp(a, "stale").await);
+    let log = fixture.dir.path().join("host.log");
+    eventual(async || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("schedule reconciliation failed")
+            .then_some(())
+    })
+    .await;
+    db.execute_batch("ALTER TABLE unavailable_recurring RENAME TO runtime_recurring")
+        .unwrap();
+    eventual(async || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("schedule reconciliation recovered")
+            .then_some(())
+    })
+    .await;
+    assert!(admit_mllp(b, "after-recovery").await);
+}
+
+#[tokio::test]
+async fn dedicated_poller_retries_missing_bundle_after_startup_fallback() {
+    let fixture = Fixture::new();
+    let p = fixture.dir.path();
+    // Publish a second valid bundle with the same contract but different WASM
+    // bytes, so hiding its manifest does not affect the retained declaration.
+    let mut wasm = fs::read(p.join("fixture.wasm")).unwrap();
+    wasm.extend_from_slice(&[0, 2, 1, b'x']); // valid custom section named "x"
+    fs::write(p.join("candidate.wasm"), wasm).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dispositor-grapheme/fixtures/normalize-a.gr");
+    let published = fixture
+        .cli()
+        .arg("bundle-publish")
+        .arg(p.join("bundles"))
+        .arg(source)
+        .args(["Normalize", "core", "echo"])
+        .arg(p.join("candidate.wasm"))
+        .output()
+        .unwrap();
+    assert!(
+        published.status.success(),
+        "{}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+    let reference: Value = serde_json::from_slice(&published.stdout).unwrap();
+    let mut grants: Value =
+        serde_json::from_slice(&fs::read(p.join("policy.json")).unwrap()).unwrap();
+    grants[reference["module_digest"].as_str().unwrap()] = json!(["core.echo"]);
+    fs::write(p.join("policy.json"), grants.to_string()).unwrap();
+    let package = p.join("poller.json");
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let yaml = format!(
+        "name: sample\nversion: 1.0.0\ntype: poller\nplugin_location: inert.dll\nscheduler:\n  cron_expression: '0 0 1 1 *'\n  server: {{name: fixture, address: 'http://{addr}/source'}}\nforwarding:\n  destinations:\n    - {{name: sink, type: http, url: 'http://{addr}/sink'}}\n"
+    );
+    let write = |binding: &Value| {
+        fs::write(
+            &package,
+            json!({"docket_yaml":yaml,"binding":binding}).to_string(),
+        )
+        .unwrap()
+    };
+    let run = || {
+        let mut cmd = fixture.cli();
+        cmd.arg("run-keryx-poller")
+            .arg(&package)
+            .arg(p.join("db"))
+            .args(["127.0.0.1:0", "1"]);
+        cmd
+    };
+    write(&fixture.binding);
+    let (host, _) = fixture.start(run()).await;
+    let ledger = fixture.ledger();
+    let old = ledger.inspect().await.unwrap().active[0].2.clone();
+    drop(host);
+    let mut binding = fixture.binding.clone();
+    let digest = reference["artifact_digest"].as_str().unwrap();
+    assert_ne!(binding["bundle_digest"], digest);
+    binding["bundle_digest"] = json!(digest);
+    let manifest = p
+        .join("bundles/blobs")
+        .join(digest.strip_prefix("sha256:").unwrap());
+    let missing = p.join("unavailable-manifest");
+    fs::rename(&manifest, &missing).unwrap();
+    write(&binding);
+    let (_host, _) = fixture.start(run()).await;
+    assert_eq!(ledger.inspect().await.unwrap().active[0].2, old);
+    let log = p.join("host.log");
+    eventual(async || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("poller candidate rejected:")
+            .then_some(())
+    })
+    .await;
+    fs::rename(&missing, &manifest).unwrap();
+    eventual(async || (ledger.inspect().await.ok()?.active.first()?.2 != old).then_some(())).await;
+}
+
+async fn scheduled_docket_rollback(command: &str) {
+    let fixture = Fixture::new();
+    let p = fixture.dir.path();
+    let declaration = p.join("declaration");
+    let (a, b, pair_count) = match command {
+        "run-keryx-poller" => {
+            let yaml = include_str!("../../../examples/keryx/p05-poller.yaml");
+            let package = |cron| {
+                json!({"docket_yaml":yaml.replace("* * * * *", cron),"binding":fixture.binding})
+                    .to_string()
+            };
+            (package("0 0 1 1 *"), package("0 1 1 1 *"), 1)
+        }
+        "run-keryx-matrix" => {
+            let yaml = include_str!("../../../examples/keryx/p07-matrix.yaml")
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("authentication:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let bindings: Vec<_> = [("a-b", "c"), ("a-b", "b-c"), ("a", "b-c")]
+                .into_iter()
+                .map(|(tenant, endpoint)| {
+                    let mut binding = fixture.binding.clone();
+                    binding["tenant"] = json!(tenant);
+                    json!({"tenant_id":tenant,"endpoint_id":endpoint,"binding":binding})
+                })
+                .collect();
+            let package = |date| {
+                json!({"docket_yaml":yaml.replace("29 2", date),"matrix_bindings":bindings})
+                    .to_string()
+            };
+            (package("1 1"), package("2 1"), 3)
+        }
+        "run-native-fixture" => {
+            let yaml = include_str!("../../../examples/native-http.yaml");
+            let docket = |cron| yaml.replace("0 * * * * * *", cron);
+            (docket("0 0 0 1 1 * *"), docket("0 1 0 1 1 * *"), 1)
+        }
+        _ => unreachable!(),
+    };
+    let write = |text: &str| {
+        fs::write(p.join("next"), text).unwrap();
+        fs::rename(p.join("next"), &declaration).unwrap();
+    };
+    let run = || {
+        let mut cmd = fixture.cli();
+        cmd.arg(command)
+            .arg(&declaration)
+            .arg(p.join("db"))
+            .args(["127.0.0.1:0", "1"]);
+        cmd
+    };
+    write(&a);
+    let (mut host, _) = fixture.start(run()).await;
+    let db = rusqlite::Connection::open(p.join("db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let active = || {
+        db.prepare("SELECT revision FROM dispositor_active ORDER BY revision")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let schedules = || {
+        db.prepare(
+            "SELECT recurring_id FROM runtime_recurring WHERE enabled=1 ORDER BY recurring_id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let original = active();
+    assert_eq!(original.len(), pair_count);
+    let expected = original
+        .iter()
+        .map(|rev| format!("dispositor:{rev}"))
+        .collect::<Vec<_>>();
+    eventual(async || (schedules() == expected).then_some(())).await;
+
+    // Remove the projected rows and prevent their recreation in one SQLite
+    // transaction. The registry stays writable, and recovery is observable
+    // even when the final declaration is exactly the original bytes.
+    let fault_projection = || {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM runtime_recurring;
+             CREATE TRIGGER fail_projection BEFORE INSERT ON runtime_recurring
+             BEGIN SELECT RAISE(ABORT, 'synthetic projection failure'); END;
+             COMMIT;",
+        )
+        .unwrap();
+    };
+    let repair_projection = || db.execute_batch("DROP TRIGGER fail_projection").unwrap();
+    fault_projection();
+    let log = p.join("host.log");
+    let logged = |message: &str| fs::read_to_string(&log).unwrap().contains(message);
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    write(&b);
+    let replacement = eventual(async || {
+        let revisions = active();
+        (revisions.len() == pair_count && revisions.iter().all(|r| !original.contains(r)))
+            .then_some(revisions)
+    })
+    .await;
+    assert!(schedules().is_empty());
+    write(&a);
+    timeout(Duration::from_secs(4), async {
+        while active() != original {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("restored A never committed during projection failure; active: {:?}; replacement: {replacement:?}; log: {}", active(), fs::read_to_string(&log).unwrap()));
+    assert!(schedules().is_empty());
+
+    // Repair on the same daemon, without another declaration edit or restart.
+    repair_projection();
+    eventual(async || (schedules() == expected).then_some(())).await;
+    assert_eq!(active(), original);
+
+    // Force a real precommit write failure: replacing the active set must
+    // roll back to A, and startup can still verify it while projection is down.
+    host.graceful().await;
+    fault_projection();
+    db.execute_batch(
+        "CREATE TRIGGER fail_registry BEFORE INSERT ON dispositor_active
+         BEGIN SELECT RAISE(ABORT, 'synthetic registry failure'); END;",
+    )
+    .unwrap();
+    write(&b);
+    let (mut host, _) = fixture.start(run()).await;
+    assert_eq!(active(), original);
+    assert!(logged("resumed verified active revision"));
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    host.graceful().await;
+    db.execute_batch("DROP TRIGGER fail_registry").unwrap();
+
+    // The same valid B now commits during startup, despite projection still failing.
+    let (mut host, _) = fixture.start(run()).await;
+    assert_eq!(active(), replacement);
+    assert!(!logged("resumed verified active revision"));
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    write(&a);
+    eventual(async || (active() == original).then_some(())).await;
+    repair_projection();
+    eventual(async || (schedules() == expected).then_some(())).await;
+    assert_eq!(active(), original);
+
+    // Explicit removal still clears the registry and drains work. A fault
+    // disabling old schedules does not turn removal into rejection, even
+    // when starting with the file still absent. Repair needs no file edit.
+    db.execute_batch(
+        "CREATE TRIGGER fail_disable BEFORE UPDATE ON runtime_recurring
+         WHEN NEW.enabled=0
+         BEGIN SELECT RAISE(ABORT, 'synthetic disable failure'); END;",
+    )
+    .unwrap();
+    fs::remove_file(&declaration).unwrap();
+    eventual(async || logged("docket removed; existing work drains").then_some(())).await;
+    assert!(active().is_empty());
+    assert_eq!(schedules(), expected);
+    host.graceful().await;
+    let (_host, _) = fixture.start(run()).await;
+    assert!(active().is_empty());
+    eventual(async || logged("schedule reconciliation failed").then_some(())).await;
+    db.execute_batch("DROP TRIGGER fail_disable").unwrap();
+    eventual(async || schedules().is_empty().then_some(())).await;
+    assert!(active().is_empty());
+}
+
+#[tokio::test]
+async fn poller_watcher_rolls_back_during_schedule_projection_fault() {
+    scheduled_docket_rollback("run-keryx-poller").await;
+}
+
+#[tokio::test]
+async fn matrix_watcher_rolls_back_during_schedule_projection_fault() {
+    scheduled_docket_rollback("run-keryx-matrix").await;
+}
+
+#[tokio::test]
+async fn plain_watcher_rolls_back_during_schedule_projection_fault() {
+    scheduled_docket_rollback("run-native-fixture").await;
+}

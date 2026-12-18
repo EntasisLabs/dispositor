@@ -90,3 +90,5 @@ cargo clippy --locked --offline -j 2 --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 sh examples/transports/rabbitmq/run.sh
 ```
+
+Declared native delivery retry policies use the same capped exponential delay as [HTTP forwarding](p04-http-forwarding.md), supplied explicitly to Stasis 0.18.0 so implicit full jitter does not shorten the declared delay. Undeclared native policies and lease recovery retain Stasis backoff.

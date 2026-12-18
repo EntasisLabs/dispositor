@@ -213,7 +213,7 @@ pub(super) async fn prepare(
 }
 
 pub(super) struct Ingress {
-    revision: String,
+    plan: IntegrationPlan,
     address: Option<SocketAddr>,
     stop: watch::Sender<()>,
     task: JoinHandle<()>,
@@ -221,19 +221,39 @@ pub(super) struct Ingress {
 impl Ingress {
     pub fn start(sdk: Sdk, plan: IntegrationPlan, listener: Option<TcpListener>) -> Option<Self> {
         let profile = plan.native_receiver()?.clone();
-        let revision = plan.revision().0.clone();
         let address = profile.listen();
         let (stop, rx) = watch::channel(());
-        let task = tokio::spawn(supervise(Arc::new(sdk), plan, profile, listener, rx));
+        let task = tokio::spawn(supervise(
+            Arc::new(sdk),
+            plan.clone(),
+            profile,
+            listener,
+            rx,
+        ));
         Some(Self {
-            revision,
+            plan,
             address,
             stop,
             task,
         })
     }
     pub fn matches(&self, plan: &IntegrationPlan) -> bool {
-        self.revision == plan.revision().0
+        self.plan.revision() == plan.revision() && !self.task.is_finished()
+    }
+    pub(super) fn finished(&self) -> bool {
+        self.task.is_finished()
+    }
+    /// Reconcile only a finished task. An unavailable registry is retried by
+    /// the new supervisor before it opens a session; known retirement is final.
+    pub(super) async fn recover(self, sdk: &Sdk) -> Option<Self> {
+        let plan = self.plan.clone();
+        if self.begin_stop().await.is_err() {
+            eprintln!("native receiver task ended unexpectedly; checking committed revision");
+        }
+        if matches!(sdk.is_active_revision(&plan), Ok(false)) {
+            return None;
+        }
+        Self::start(sdk.clone(), plan, None)
     }
     pub(super) fn address(&self) -> Option<SocketAddr> {
         self.address
@@ -259,10 +279,8 @@ async fn supervise(
     stop: watch::Receiver<()>,
 ) {
     let mut delay = Duration::from_millis(250);
-    loop {
-        if stop.has_changed().is_err() || !is_current(&sdk, &plan) {
-            return;
-        }
+    let mut session_outage = false;
+    while await_current(|| sdk.is_active_revision(&plan), stop.clone()).await {
         let started = Instant::now();
         match &profile {
             Receiver::Rabbitmq { .. } => run_rabbit(&sdk, &plan, &profile, stop.clone()).await,
@@ -296,22 +314,45 @@ async fn supervise(
                 }
             }
         }
-        if stop.has_changed().is_err() || !is_current(&sdk, &plan) {
+        if stop.has_changed().is_err() {
             return;
         }
         if started.elapsed() >= Duration::from_secs(30) {
             delay = Duration::from_millis(250);
+            session_outage = false;
         }
-        eprintln!("native receiver session ended; retrying with bounded backoff");
+        if !session_outage {
+            eprintln!("native receiver session ended; retrying with bounded backoff");
+            session_outage = true;
+        }
         tokio::select! { _ = stopped(stop.clone()) => return, _ = sleep(delay) => {} }
         delay = (2 * delay).min(Duration::from_secs(8));
     }
 }
 
-fn is_current(sdk: &Sdk, plan: &IntegrationPlan) -> bool {
-    let d = plan.docket();
-    sdk.active(&d.tenant, &d.integration)
-        .is_ok_and(|p| p.revision() == plan.revision())
+// No new transport session may open while revision authority is unknown.
+async fn await_current<E>(
+    mut check: impl FnMut() -> Result<bool, E>,
+    stop: watch::Receiver<()>,
+) -> bool {
+    let mut delay = Duration::from_millis(250);
+    let mut unavailable = false;
+    loop {
+        if stop.has_changed().is_err() {
+            return false;
+        }
+        match check() {
+            Ok(current) => return current,
+            Err(_) => {
+                if !unavailable {
+                    eprintln!("native receiver registry unavailable; retrying revision check");
+                    unavailable = true;
+                }
+                tokio::select! { _ = stopped(stop.clone()) => return false, _ = sleep(delay) => {} }
+                delay = (2 * delay).min(Duration::from_secs(8));
+            }
+        }
+    }
 }
 
 async fn run_rabbit(
@@ -354,4 +395,83 @@ async fn run_rabbit(
         Some(Ok(_))
     ) {}
     consumer.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn active_plan() -> (
+        tempfile::TempDir,
+        Sdk,
+        IntegrationPlan,
+        rusqlite::Connection,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let sdk = Sdk::open(db.to_str().unwrap(), dispositor::Options::default()).unwrap();
+        sdk.register_transform(
+            dispositor::contracts::ResolvedTransform {
+                entrypoint: "echo".into(),
+                artifact_digest: "native-fixture".into(),
+            },
+            Arc::new(dispositor::NativeEcho),
+        )
+        .unwrap();
+        let plan = sdk
+            .activate_yaml(include_str!("../../../examples/http-fanout.yaml"))
+            .await
+            .unwrap();
+        let fault = rusqlite::Connection::open(db).unwrap();
+        (dir, sdk, plan, fault)
+    }
+
+    #[tokio::test]
+    async fn reconnect_waits_through_one_registry_fault() {
+        let (_dir, sdk, plan, db) = active_plan().await;
+        let (_stop, rx) = watch::channel(());
+        db.execute_batch("ALTER TABLE dispositor_active RENAME TO unavailable_active")
+            .unwrap();
+        let mut checks = 0;
+        assert!(
+            await_current(
+                || {
+                    checks += 1;
+                    let current = sdk.is_active_revision(&plan);
+                    if checks == 1 {
+                        assert!(current.is_err());
+                        db.execute_batch(
+                            "ALTER TABLE unavailable_active RENAME TO dispositor_active",
+                        )
+                        .unwrap();
+                    }
+                    current
+                },
+                rx
+            )
+            .await
+        );
+        assert_eq!(checks, 2);
+    }
+
+    #[tokio::test]
+    async fn reconnect_stops_on_confirmed_retirement() {
+        let (_dir, sdk, plan, _db) = active_plan().await;
+        let (_stop, rx) = watch::channel(());
+        sdk.remove(&plan.docket().tenant, &plan.docket().integration)
+            .await
+            .unwrap();
+        let mut checks = 0;
+        assert!(
+            !await_current(
+                || {
+                    checks += 1;
+                    sdk.is_active_revision(&plan)
+                },
+                rx
+            )
+            .await
+        );
+        assert_eq!(checks, 1);
+    }
 }

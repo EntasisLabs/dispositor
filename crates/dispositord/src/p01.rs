@@ -62,7 +62,7 @@ pub(super) async fn start(
     options: Options,
     input: &io::Result<String>,
     backend: Arc<GraphemeTransform>,
-) -> Result<(Sdk, Option<super::p10::Ingress>), Box<dyn std::error::Error>> {
+) -> Result<(Sdk, Option<super::p10::Ingress>, bool), Box<dyn std::error::Error>> {
     let proposed = input
         .as_ref()
         .map_err(|_| io::Error::other("receiver_package: could not read candidate"))
@@ -93,7 +93,7 @@ pub(super) async fn start(
             Ok(_) => {
                 let ingress =
                     super::p10::Ingress::start(sdk.clone(), candidate.plan().clone(), socket);
-                return Ok((sdk, ingress));
+                return Ok((sdk, ingress, true));
             }
             Err(e) => io::Error::other(e),
         },
@@ -106,7 +106,31 @@ pub(super) async fn start(
     let socket = super::p10::prepare(&retained, None).await?;
     let ingress = super::p10::Ingress::start(sdk.clone(), retained, socket);
     eprintln!("startup candidate rejected: {rejected}; resumed verified active revision");
-    Ok((sdk, ingress))
+    Ok((sdk, ingress, false))
+}
+
+pub(super) async fn replace_receiver(
+    sdk: &Sdk,
+    text: &str,
+    ingress: &mut Option<super::p10::Ingress>,
+) -> io::Result<String> {
+    let candidate = ready_candidate(text)?;
+    let socket = super::p10::prepare(candidate.plan(), ingress.as_ref()).await?;
+    let verified = sdk
+        .activate_single_keryx_receiver(&candidate)
+        .await
+        .map_err(io::Error::other)?;
+    if !ingress
+        .as_ref()
+        .is_some_and(|old| old.matches(candidate.plan()))
+    {
+        // The old revision is already fenced, even while its sessions drain.
+        if let Some(old) = ingress.take() {
+            old.stop().await;
+        }
+        *ingress = super::p10::Ingress::start(sdk.clone(), candidate.plan().clone(), socket);
+    }
+    Ok(verified.plan_revision)
 }
 
 /// Same reviewed package/binding format, but a separate activation mode prevents
@@ -123,10 +147,10 @@ impl PollerCandidate {
         }
     }
 
-    pub(super) async fn activate(&self, sdk: &Sdk) -> io::Result<()> {
+    pub(super) async fn commit(&self, sdk: &Sdk) -> io::Result<()> {
         match self {
-            Self::Single(plan) => sdk.activate_keryx_poller(plan, true).await,
-            Self::Matrix(matrix) => sdk.activate_keryx_matrix(matrix).await,
+            Self::Single(plan) => sdk.commit_single_keryx_poller(plan).await,
+            Self::Matrix(matrix) => sdk.commit_keryx_matrix(matrix).await,
         }
         .map_err(io::Error::other)
     }
@@ -158,7 +182,7 @@ pub(super) async fn start_poller(
     input: &io::Result<String>,
     backend: Arc<GraphemeTransform>,
     matrix_mode: bool,
-) -> Result<Sdk, Box<dyn std::error::Error>> {
+) -> Result<(Sdk, bool), Box<dyn std::error::Error>> {
     let proposed = input
         .as_ref()
         .map_err(|_| io::Error::other("poller_package: could not read candidate"))
@@ -190,21 +214,68 @@ pub(super) async fn start_poller(
         .as_ref()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     {
-        sdk.clear_active().await?;
-        return Ok(sdk);
+        sdk.commit_clear_active().await?;
+        return Ok((sdk, false));
     }
     let result = match proposed {
-        Ok(candidate) => candidate.activate(&sdk).await,
+        Ok(candidate) => candidate.commit(&sdk).await,
         Err(e) => Err(e),
     };
     if let Err(rejected) = result {
         if matrix_mode {
-            sdk.resume_keryx_matrix().await
+            sdk.verify_retained_keryx_matrix().await
         } else {
-            sdk.resume_single_keryx_poller().await
+            sdk.verify_retained_keryx_poller().await
         }
         .map_err(|_| rejected)?;
         eprintln!("poller candidate rejected; resumed verified active revision");
+        return Ok((sdk, false));
     }
-    Ok(sdk)
+    Ok((sdk, true))
+}
+
+/// An unapplied declaration is retried without rewriting it. Changes bypass
+/// backoff; only a durable registry cutover advances the applied declaration.
+/// A reversion to the last committed declaration requires no activation.
+pub(super) struct Reload {
+    applied: Option<String>,
+    observed: Option<String>,
+    next: tokio::time::Instant,
+    backoff: std::time::Duration,
+    last_error: Option<String>,
+}
+impl Reload {
+    pub(super) fn new(applied: Option<String>) -> Self {
+        Self {
+            applied,
+            observed: None,
+            next: tokio::time::Instant::now(),
+            backoff: std::time::Duration::from_millis(500),
+            last_error: None,
+        }
+    }
+    pub(super) fn due(&mut self, text: Option<&str>) -> bool {
+        if self.observed.as_deref() != text {
+            self.observed = text.map(str::to_owned);
+            self.next = tokio::time::Instant::now();
+            self.backoff = std::time::Duration::from_millis(500);
+            self.last_error = None;
+        }
+        self.applied.as_deref() != text && tokio::time::Instant::now() >= self.next
+    }
+    pub(super) fn has_applied(&self) -> bool {
+        self.applied.is_some()
+    }
+    pub(super) fn applied(&mut self, text: Option<String>) {
+        self.applied = text;
+        self.last_error = None;
+    }
+    pub(super) fn rejected(&mut self, message: String) {
+        if self.last_error.as_ref() != Some(&message) {
+            eprintln!("{message}");
+            self.last_error = Some(message);
+        }
+        self.next = tokio::time::Instant::now() + self.backoff;
+        self.backoff = (self.backoff * 2).min(std::time::Duration::from_secs(8));
+    }
 }

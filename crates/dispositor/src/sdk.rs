@@ -12,10 +12,7 @@ use stasis::{
     application::runtime::{sqlite_runtime::SqliteRuntime, typed_job::encode_typed_payload},
     domain::{
         errors::{Result, StasisError},
-        runtime::{
-            job::{JobState, NewJob},
-            recurring::RecurringDefinition,
-        },
+        runtime::{job::NewJob, recurring::RecurringDefinition},
     },
     ports::outbound::runtime::{job_store::JobStore, recurring_store::RecurringStore},
 };
@@ -81,6 +78,22 @@ pub struct Sdk {
     pub(crate) intake: Arc<Mutex<()>>,
     lanes: Arc<Semaphore>,
 }
+// The dedicated daemon has its own repair loop. Existing SDK operations
+// still project inline under the same intake lock as the registry operation.
+enum ScheduleProjection {
+    Inline,
+    Deferred,
+}
+
+impl ScheduleProjection {
+    async fn finish(self, sdk: &Sdk) -> Result<()> {
+        match self {
+            Self::Inline => sdk.reconcile().await,
+            Self::Deferred => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReceiverAdmissionError {
     Inactive,
@@ -269,6 +282,30 @@ impl Sdk {
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_retirement(revision TEXT PRIMARY KEY,pending INTEGER NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_schedule_cutover(revision TEXT PRIMARY KEY, activated_ms INTEGER NOT NULL)",[])?;
         session.execute("CREATE TABLE IF NOT EXISTS dispositor_resume_fence(revision TEXT NOT NULL,job_id TEXT NOT NULL,incarnation INTEGER NOT NULL,PRIMARY KEY(revision,job_id,incarnation))",[])?;
+        // Stasis 0.18 keys recurring jobs by nominal slot. Capture the initial
+        // scheduled_at (zero jitter) in the same transaction as a live date
+        // root's insertion, before any retry or deferral can change it.
+        session.with_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS dispositor_date_anchor(
+                    job_id TEXT PRIMARY KEY REFERENCES runtime_job(job_id) ON DELETE CASCADE,
+                    materialized_ns INTEGER NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS dispositor_capture_date_anchor AFTER INSERT ON runtime_job
+                WHEN json_extract(NEW.payload,'$.job_type')='dispositor.work'
+                  AND json_extract(NEW.payload,'$.correlation_id') GLOB 'dispositor:sha256:*'
+                  AND json_extract(NEW.payload,'$.causation_id')=json_extract(NEW.payload,'$.correlation_id')
+                  AND CASE WHEN json_valid(json_extract(NEW.payload,'$.payload_ref')) THEN
+                    json_extract(json_extract(NEW.payload,'$.payload_ref'),'$.payload.kind')='date_start'
+                    AND json_extract(json_extract(NEW.payload,'$.payload_ref'),'$.payload.window') IS NULL
+                  END
+                BEGIN
+                    INSERT INTO dispositor_date_anchor(job_id,materialized_ns)
+                    VALUES (NEW.job_id,NEW.scheduled_at);
+                END;",
+            )
+            .map_err(|_| error("initialize date-window anchor capture failed"))
+        })?;
         let http = || {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -355,12 +392,20 @@ impl Sdk {
         Ok(plan)
     }
     pub async fn activate(&self, plan: &IntegrationPlan) -> Result<()> {
-        self.activate_inner(plan, false).await
+        self.activate_inner(plan, false, ScheduleProjection::Inline)
+            .await
     }
     /// Reconcile the only desired docket of a dedicated, single-docket host.
     /// Validation happens before the active set changes; old plans are retained.
     pub async fn activate_single(&self, plan: &IntegrationPlan) -> Result<()> {
-        self.activate_inner(plan, true).await
+        self.activate_inner(plan, true, ScheduleProjection::Inline)
+            .await
+    }
+    /// Validate and commit a dedicated plain docket without projecting schedules.
+    /// The host must run [`Self::tick`] or [`Self::reconcile_schedules`] separately.
+    pub async fn commit_single(&self, plan: &IntegrationPlan) -> Result<()> {
+        self.activate_inner(plan, true, ScheduleProjection::Deferred)
+            .await
     }
     /// Bind a compiled P01 receiver in an embedded SDK without touching other routes.
     pub async fn activate_keryx_receiver(
@@ -371,6 +416,8 @@ impl Sdk {
     }
 
     /// The same binding gate, using the existing single-docket host semantics.
+    /// Success marks the registry commit, not schedule projection. Hosts
+    /// should install the listener and independently reconcile schedules.
     pub async fn activate_single_keryx_receiver(
         &self,
         candidate: &ReceiverCandidate,
@@ -396,17 +443,43 @@ impl Sdk {
         plan: &IntegrationPlan,
         exclusive: bool,
     ) -> Result<()> {
+        self.activate_poller_inner(plan, exclusive, ScheduleProjection::Inline)
+            .await
+    }
+
+    /// Validate and commit a dedicated poller without projecting schedules.
+    /// The host must run [`Self::tick`] or [`Self::reconcile_schedules`] separately.
+    pub async fn commit_single_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
+        self.activate_poller_inner(plan, true, ScheduleProjection::Deferred)
+            .await
+    }
+
+    async fn activate_poller_inner(
+        &self,
+        plan: &IntegrationPlan,
+        exclusive: bool,
+        projection: ScheduleProjection,
+    ) -> Result<()> {
         let _guard = self.intake.lock().await;
         if plan.matrix_pair().is_some() {
             return Err(error("matrix pair requires whole-matrix activation"));
         }
         self.validate_keryx_poller(plan).await?;
         self.retain_active(plan, exclusive)?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     /// Resume a dedicated poller host after rejecting its startup candidate.
     pub async fn resume_single_keryx_poller(&self) -> Result<()> {
+        self.resume_poller_inner(ScheduleProjection::Inline).await
+    }
+
+    /// Revalidate the retained dedicated poller without projecting schedules.
+    pub async fn verify_retained_keryx_poller(&self) -> Result<()> {
+        self.resume_poller_inner(ScheduleProjection::Deferred).await
+    }
+
+    async fn resume_poller_inner(&self, projection: ScheduleProjection) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
@@ -418,7 +491,7 @@ impl Sdk {
             return Err(error("expected retained single poller"));
         }
         self.validate_keryx_poller(&plan).await?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     /// Atomically replace the desired set on a dedicated matrix host, only
@@ -427,15 +500,43 @@ impl Sdk {
         &self,
         candidate: &crate::contracts::keryx::MatrixCandidate,
     ) -> Result<()> {
+        self.activate_matrix_inner(candidate, ScheduleProjection::Inline)
+            .await
+    }
+
+    /// Validate and atomically commit a dedicated matrix without projecting schedules.
+    /// The host must run [`Self::tick`] or [`Self::reconcile_schedules`] separately.
+    pub async fn commit_keryx_matrix(
+        &self,
+        candidate: &crate::contracts::keryx::MatrixCandidate,
+    ) -> Result<()> {
+        self.activate_matrix_inner(candidate, ScheduleProjection::Deferred)
+            .await
+    }
+
+    async fn activate_matrix_inner(
+        &self,
+        candidate: &crate::contracts::keryx::MatrixCandidate,
+        projection: ScheduleProjection,
+    ) -> Result<()> {
         let _guard = self.intake.lock().await;
         for plan in candidate.plans() {
             self.validate_keryx_poller(plan).await?;
         }
         self.retain_set(candidate.plans(), true)?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     pub async fn resume_keryx_matrix(&self) -> Result<()> {
+        self.resume_matrix_inner(ScheduleProjection::Inline).await
+    }
+
+    /// Revalidate all retained dedicated matrix pairs without projecting schedules.
+    pub async fn verify_retained_keryx_matrix(&self) -> Result<()> {
+        self.resume_matrix_inner(ScheduleProjection::Deferred).await
+    }
+
+    async fn resume_matrix_inner(&self, projection: ScheduleProjection) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
@@ -449,7 +550,7 @@ impl Sdk {
             }
             self.validate_keryx_poller(&plan).await?;
         }
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     pub(crate) async fn validate_keryx_poller(&self, plan: &IntegrationPlan) -> Result<()> {
@@ -474,8 +575,9 @@ impl Sdk {
         let modules = self
             .verify_receiver_transform(candidate.plan().docket().transform.resolved())
             .await?;
+        // The registry commit is the activation boundary. The host can now
+        // install the verified listener, even if schedule projection is down.
         self.retain_active(candidate.plan(), exclusive)?;
-        self.reconcile().await?;
         Ok(candidate.describe(modules))
     }
 
@@ -503,11 +605,16 @@ impl Sdk {
         .map_err(|_| error("binding: transform verification panicked"))?
     }
 
-    async fn activate_inner(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
+    async fn activate_inner(
+        &self,
+        plan: &IntegrationPlan,
+        exclusive: bool,
+        projection: ScheduleProjection,
+    ) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.validate_activation(plan).await?;
         self.retain_active(plan, exclusive)?;
-        self.reconcile().await
+        projection.finish(self).await
     }
 
     fn retain_active(&self, plan: &IntegrationPlan, exclusive: bool) -> Result<()> {
@@ -591,15 +698,29 @@ impl Sdk {
     /// Recover the last successfully activated docket after rejecting a startup
     /// declaration. Never resurrect a removed docket or infer a latest bundle.
     pub async fn resume_single(&self) -> Result<()> {
-        self.resume_single_inner(false).await.map(|_| ())
+        self.resume_single_inner(false, ScheduleProjection::Inline)
+            .await
+            .map(|_| ())
+    }
+
+    /// Revalidate the retained dedicated plain docket without projecting schedules.
+    pub async fn verify_retained_single(&self) -> Result<()> {
+        self.resume_single_inner(false, ScheduleProjection::Deferred)
+            .await
+            .map(|_| ())
     }
 
     /// Resume a dedicated P01 host after rejecting its startup candidate.
     pub async fn resume_single_keryx_receiver(&self) -> Result<IntegrationPlan> {
-        self.resume_single_inner(true).await
+        self.resume_single_inner(true, ScheduleProjection::Deferred)
+            .await
     }
 
-    async fn resume_single_inner(&self, keryx: bool) -> Result<IntegrationPlan> {
+    async fn resume_single_inner(
+        &self,
+        keryx: bool,
+        projection: ScheduleProjection,
+    ) -> Result<IntegrationPlan> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         let revisions = self.active_revisions()?;
@@ -616,7 +737,7 @@ impl Sdk {
         } else {
             self.validate_activation(&plan).await?;
         }
-        self.reconcile().await?;
+        projection.finish(self).await?;
         Ok(plan)
     }
     pub(crate) async fn validate_activation(&self, plan: &IntegrationPlan) -> Result<()> {
@@ -681,14 +802,27 @@ impl Sdk {
             Err(error("missing exact transform revision"))
         }
     }
-    pub fn active(&self, tenant: &str, integration: &str) -> Result<IntegrationPlan> {
-        let revision: Option<String> = self.engine.rt.job_store.session().query_opt(
+    fn active_revision(&self, tenant: &str, integration: &str) -> Result<Option<String>> {
+        self.engine.rt.job_store.session().query_opt(
             "SELECT revision FROM dispositor_active WHERE tenant=?1 AND integration=?2",
             [tenant, integration],
             |r| r.get(0),
-        )?;
-        self.engine
-            .plan(&revision.ok_or_else(|| error("integration inactive"))?)
+        )
+    }
+
+    /// Check the durable revision fence without loading a plan. `Ok(false)`
+    /// confirms retirement; an error means the registry could not be checked.
+    pub fn is_active_revision(&self, plan: &IntegrationPlan) -> Result<bool> {
+        let d = plan.docket();
+        Ok(self.active_revision(&d.tenant, &d.integration)?.as_ref() == Some(&plan.revision().0))
+    }
+
+    pub fn active(&self, tenant: &str, integration: &str) -> Result<IntegrationPlan> {
+        self.engine.plan(
+            &self
+                .active_revision(tenant, integration)?
+                .ok_or_else(|| error("integration inactive"))?,
+        )
     }
     /// Stops intake and future schedules, without canceling any queued revision.
     pub async fn remove(&self, tenant: &str, integration: &str) -> Result<()> {
@@ -703,6 +837,16 @@ impl Sdk {
     /// Clear desired state for a dedicated single-docket host, including when
     /// the declaration was removed while the process was down. Work drains.
     pub async fn clear_active(&self) -> Result<()> {
+        self.clear_active_inner(ScheduleProjection::Inline).await
+    }
+
+    /// Commit an empty dedicated registry without projecting schedules. Work drains;
+    /// the host scheduler disables displaced schedules on its next successful pass.
+    pub async fn commit_clear_active(&self) -> Result<()> {
+        self.clear_active_inner(ScheduleProjection::Deferred).await
+    }
+
+    async fn clear_active_inner(&self, projection: ScheduleProjection) -> Result<()> {
         let _guard = self.intake.lock().await;
         self.ensure_legacy_registry()?;
         self.engine
@@ -710,7 +854,7 @@ impl Sdk {
             .job_store
             .session()
             .execute("DELETE FROM dispositor_active", [])?;
-        self.reconcile().await
+        projection.finish(self).await
     }
     pub(crate) fn active_revisions(&self) -> Result<Vec<String>> {
         self.engine.rt.job_store.session().query_map(
@@ -720,7 +864,7 @@ impl Sdk {
         )
     }
     // Desired configuration is durable separately from execution. Reconcile before
-    // every scheduler tick and after reload, repairing a crash between these writes.
+    // every scheduler tick, repairing a failure or crash after registry cutover.
     pub(crate) async fn reconcile(&self) -> Result<()> {
         let rows: Vec<(String, Option<i64>)> = self.engine.rt.job_store.session().query_map(
             "SELECT a.revision,c.activated_ms FROM dispositor_active a
@@ -750,7 +894,11 @@ impl Sdk {
             let entry = desired.remove(&schedule.id);
             let enabled = entry.is_some();
             let previous = schedule.next_run_at;
+            // A retained split-write lease marks an ambiguous occurrence. Keep
+            // its due slot intact for operator reconciliation and Stasis fencing.
             if let Some((_, Some(cutoff))) = entry
+                && schedule.lease_owner.is_none()
+                && schedule.lease_expires_at.is_none()
                 && previous <= cutoff
             {
                 // Rollback reuses the identity, not the missed slots from an
@@ -772,12 +920,19 @@ impl Sdk {
         }
         Ok(())
     }
+    /// Repair schedule projection without materializing any occurrences. A
+    /// receiver-only host uses this to disable schedules displaced by cutover.
+    pub async fn reconcile_schedules(&self) -> Result<()> {
+        let _guard = self.intake.lock().await;
+        self.reconcile().await
+    }
+
     /// Stasis owns cron materialization, recovery, leases and backoff.
     pub async fn tick(&self) -> Result<usize> {
         let _guard = self.intake.lock().await;
         self.engine.reconcile_cancellations().await?;
         self.reconcile().await?;
-        if self.engine.pending().await? >= self.engine.options.max_pending {
+        if self.engine.pending_intake()? >= self.engine.options.max_pending {
             return Ok(0);
         }
         self.engine.rt.materialize_recurring_now("dispositor").await
@@ -885,11 +1040,10 @@ impl Sdk {
         let _guard = tokio::time::timeout_at(deadline, self.intake.lock())
             .await
             .map_err(|_| Rejected::Deadline)?;
-        let d = authorized.docket();
-        let active = self
-            .active(&d.tenant, &d.integration)
-            .map_err(|_| Rejected::Inactive)?;
-        if active.revision() != authorized.revision() {
+        if !self
+            .is_active_revision(authorized)
+            .map_err(|_| Rejected::Uncertain)?
+        {
             return Err(Rejected::Inactive);
         }
         self.validate_webhook(event_key, record_id, &payload)
@@ -897,7 +1051,7 @@ impl Sdk {
         if tokio::time::Instant::now() >= deadline {
             return Err(Rejected::Deadline);
         }
-        self.submit_record(&active, event_key, record_id, payload, Some(deadline))
+        self.submit_record(authorized, event_key, record_id, payload, Some(deadline))
             .await
             .map_err(|e| match e {
                 AdmissionFailure::Capacity => Rejected::Capacity,
@@ -987,7 +1141,7 @@ impl Sdk {
             }
             Ok((
                 None,
-                self.engine.pending().await? >= self.engine.options.max_pending,
+                self.engine.pending_intake()? >= self.engine.options.max_pending,
             ))
         };
         let (existing, full) = match deadline {
@@ -1062,12 +1216,32 @@ impl Engine {
         }
         Ok(plan)
     }
-    pub(crate) async fn pending(&self) -> Result<usize> {
-        let mut n = 0;
-        for state in [JobState::Enqueued, JobState::Running, JobState::Leased] {
-            n += self.rt.job_store.list_by_state(state).await?.len();
-        }
-        Ok(n)
+    pub(crate) fn pending_intake(&self) -> Result<usize> {
+        self.pending(false)
+    }
+
+    pub(crate) fn pending_downstream(&self) -> Result<usize> {
+        self.pending(true)
+    }
+
+    fn pending(&self, downstream_only: bool) -> Result<usize> {
+        // Count in a single SQLite snapshot: workers can move jobs between
+        // these states concurrently. Use the same retained row/envelope format
+        // as the retirement selector, so existing ledgers need no backfill.
+        let count: i64 = self
+            .rt
+            .job_store
+            .session()
+            .query_opt(
+                "SELECT COUNT(*) FROM runtime_job WHERE state IN ('Enqueued','Leased','Running')
+             AND (NOT ?1 OR NOT COALESCE(json_extract(payload,'$.job_type')='dispositor.work'
+             AND json_extract(json_extract(payload,'$.payload_ref'),'$.payload.kind')
+                 IN ('page','date_start','matrix_start'), 0))",
+                [downstream_only],
+                |row| row.get(0),
+            )?
+            .unwrap_or_default();
+        Ok(count as usize)
     }
 }
 
