@@ -1336,7 +1336,7 @@ async fn live_operator_resume_keeps_other_integration_running() {
     assert_eq!(one[0], one[1]);
     assert_eq!(calls.iter().filter(|(r, _, _)| r == "two").count(), 2);
     let db = rusqlite::Connection::open(fixture.dir.path().join("db")).unwrap();
-    let audit: (u64,u64) = db.query_row("SELECT count(*), sum(result='resumed' AND actor='alice' AND tenant='fixture' AND integration='one' AND reason='recipient_recovered' AND completed_at IS NOT NULL) FROM dispositor_live_resume",[],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let audit: (i64,i64) = db.query_row("SELECT count(*), sum(result='resumed' AND actor='alice' AND tenant='fixture' AND integration='one' AND reason='recipient_recovered' AND completed_at IS NOT NULL) FROM dispositor_live_resume",[],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(audit, (2, 1));
     sink_task.abort();
 }
