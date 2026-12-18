@@ -784,8 +784,14 @@ impl Engine {
                 };
                 let policy = plan.http_forwarding(&dest.id);
                 let retry_delivery = |message: &str| {
-                    if policy.is_some_and(|p| p.retry.is_some()) {
-                        JobConsumeError::retry(message)
+                    if let Some(r) = policy.and_then(|p| p.retry.as_ref()) {
+                        // Stasis 0.18 applies full jitter to implicit backoff.
+                        // Preserve the declared HTTP delay (and credential rotation
+                        // window) using its durable, explicit retry-after mechanism.
+                        let delay = u64::from(r.initial_delay_seconds)
+                            .saturating_mul(2_u64.saturating_pow(ctx.attempt.saturating_sub(1)))
+                            .min(u64::from(r.max_delay_seconds));
+                        JobConsumeError::retry_after(Duration::from_secs(delay), message)
                     } else {
                         retry(message)
                     }

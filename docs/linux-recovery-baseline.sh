@@ -77,7 +77,7 @@ LOCK
 run build timeout --kill-after=15s 35m cargo build --locked --workspace -j 2
 sha256sum "$CARGO_TARGET_DIR/debug/dispositord"
 file "$CARGO_TARGET_DIR/debug/dispositord"
-run workspace timeout --kill-after=15s 40m cargo test --locked --workspace -j 2 -- --test-threads=1 || :
+run workspace timeout --kill-after=15s 40m cargo test --locked --workspace --no-fail-fast -j 2 -- --test-threads=1 || :
 # Run the independent HTTP drill even if Docker later cannot pull the broker.
 run drill timeout --kill-after=30s 3m env -u PYTHONOPTIMIZE python3 -u "$fixture" "$CARGO_TARGET_DIR/debug/dispositord" "$d" || :
 # Serial and per-test invocations give a distinct exit/result for all five.
