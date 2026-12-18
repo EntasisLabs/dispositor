@@ -230,13 +230,42 @@ impl Engine {
         cursor: Option<&str>,
     ) -> JobResult<reqwest::Response> {
         let mut request = if let Some(source) = plan.http_source() {
-            // Retained compiled plans revalidate literal loopback on decode.
+            // Retained compiled plans revalidate scoped endpoints on decode.
             // The consumer validates the compiled target before credential lookup.
             if cursor.is_some() {
                 return Err(fatal("compiled source does not support continuations"));
             }
-            let mut request = self
-                .direct_client
+            let remote = plan
+                .docket()
+                .poll
+                .as_ref()
+                .is_some_and(|p| p.url.starts_with("https://"));
+            let remote_client;
+            let client = if remote {
+                let base =
+                    reqwest::Url::parse(&plan.docket().poll.as_ref().expect("compiled source").url)
+                        .map_err(|_| fatal("invalid scoped poll endpoint"))?;
+                let target =
+                    reqwest::Url::parse(url).map_err(|_| fatal("invalid scoped poll target"))?;
+                if target.origin() != base.origin()
+                    || target.path() != base.path()
+                    || !target.username().is_empty()
+                    || target.password().is_some()
+                    || target.fragment().is_some()
+                {
+                    return Err(fatal("poll target outside approved endpoint"));
+                }
+                let auth = source
+                    .authentication
+                    .as_ref()
+                    .ok_or_else(|| fatal("missing scoped poll credential reference"))?;
+                remote_client = crate::forwarding::remote_source_client(plan, auth)
+                    .ok_or_else(|| retry("poll pre-send TLS configuration unavailable"))?;
+                &remote_client
+            } else {
+                &self.direct_client
+            };
+            let mut request = client
                 .get(url)
                 .timeout(Duration::from_secs(source.timeout_seconds.into()));
             if let Some(auth) = &source.authentication {
@@ -259,7 +288,17 @@ impl Engine {
         if !status.is_success() {
             let transient = status.is_server_error()
                 || status.as_u16() == 429
-                || (plan.http_source().is_some() && status.as_u16() == 408);
+                || (plan.http_source().is_some() && status.as_u16() == 408)
+                || (status.as_u16() == 401
+                    && plan
+                        .docket()
+                        .poll
+                        .as_ref()
+                        .is_some_and(|p| p.url.starts_with("https://"))
+                    && plan
+                        .http_source()
+                        .and_then(|p| p.authentication.as_ref())
+                        .is_some_and(|a| a.scheme == Scheme::Bearer));
             return Err(if transient {
                 retry("poll retryable rejection")
             } else {
@@ -887,12 +926,22 @@ impl Engine {
                     .strip_prefix('[')
                     .and_then(|host| host.strip_suffix(']'))
                     .unwrap_or(host);
-                let client = if literal.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+                let policy = plan.http_forwarding(&dest.id);
+                let remote_client;
+                let client = if url.scheme() == "https" && policy.is_some() {
+                    let auth = policy
+                        .and_then(|p| p.authentication.as_ref())
+                        .ok_or_else(|| fatal("missing scoped delivery credential reference"))?;
+                    remote_client = crate::forwarding::remote_destination_client(&plan, dest, auth)
+                        .ok_or_else(|| retry("delivery pre-send TLS configuration unavailable"))?;
+                    &remote_client
+                } else if policy.is_some()
+                    || literal.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                {
                     &engine.direct_client
                 } else {
                     &engine.client
                 };
-                let policy = plan.http_forwarding(&dest.id);
                 let retry_delivery = |message: &str| {
                     if let Some(r) = policy.and_then(|p| p.retry.as_ref()) {
                         declared_retry(r, ctx.attempt, message)

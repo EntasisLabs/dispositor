@@ -1,5 +1,6 @@
 use super::{
-    Destination, DestinationAuthentication, RetryPolicy, SpecError, receiver::local_http_url,
+    Destination, DestinationAuthentication, RetryPolicy, SpecError,
+    receiver::{local_http_url, remote_https_url},
 };
 use crate::docket::{
     HttpDestination,
@@ -76,8 +77,8 @@ pub(super) fn lower(
     if !valid_id(name) {
         return Err(invalid("name", "invalid destination identifier"));
     }
-    if kind != "http" {
-        return Err(invalid("type", "expected http"));
+    if !matches!(kind.as_str(), "http" | "https") {
+        return Err(invalid("type", "expected http or https"));
     }
     unsupported!(
         bootstrap_servers,
@@ -93,11 +94,11 @@ pub(super) fn lower(
     );
     let url = url
         .as_deref()
-        .filter(|url| local_http_url(url))
+        .filter(|url| if kind == "https" { remote_https_url(url) } else { local_http_url(url) })
         .ok_or_else(|| {
             invalid(
                 "url",
-                "expected literal loopback HTTP URL without credentials, query or fragment",
+                "expected canonical HTTPS or literal loopback HTTP URL matching type, without credentials, query or fragment",
             )
         })?;
     let method = match method.as_deref().unwrap_or("POST") {
@@ -149,6 +150,12 @@ pub(super) fn lower(
     } else {
         None
     };
+    if kind == "https" && authentication.is_none() {
+        return Err(invalid(
+            "authentication",
+            "HTTPS requires an approved credential reference",
+        ));
+    }
     let policy = HttpForwarding {
         method,
         headers: public_headers,

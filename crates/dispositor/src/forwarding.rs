@@ -71,6 +71,11 @@ pub(crate) fn source_header(
     plan: &IntegrationPlan,
     auth: &Authentication,
 ) -> Option<(HeaderName, HeaderValue)> {
+    let path = std::env::var_os(source_grant_name(plan, auth)?)?;
+    local_header(Path::new(&path), auth)
+}
+
+fn source_grant_name(plan: &IntegrationPlan, auth: &Authentication) -> Option<String> {
     let d = plan.docket();
     let scope = [
         d.tenant.as_str(),
@@ -80,8 +85,58 @@ pub(crate) fn source_header(
         auth.credential_ref.as_str(),
     ];
     let digest = Sha256::digest(serde_json::to_vec(&scope).expect("string tuple"));
-    let path = std::env::var_os(format!("DISPOSITOR_SOURCE_FILE_{digest:X}"))?;
-    local_header(Path::new(&path), auth)
+    Some(format!("DISPOSITOR_SOURCE_FILE_{digest:X}"))
+}
+
+/// A distinct direct TLS client for an approved remote endpoint. Alternative
+/// trust roots are explicit operator grants scoped identically to credentials.
+/// No ambient proxy, redirects, invalid-cert switch, or HTTP fallback.
+fn remote_client(grant: &str) -> Option<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(std::time::Duration::from_secs(10));
+    if let Some(path) = std::env::var_os(format!("{grant}_CA")) {
+        let path = Path::new(&path);
+        if !path.is_absolute() || !path.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut pem = Vec::new();
+        File::open(path)
+            .ok()?
+            .take(65537)
+            .read_to_end(&mut pem)
+            .ok()?;
+        if pem.len() > 65536 {
+            return None;
+        }
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem).ok()?;
+        if certificates.is_empty() {
+            return None;
+        }
+        builder = builder.tls_built_in_root_certs(false);
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    builder.build().ok()
+}
+
+pub(crate) fn remote_source_client(
+    plan: &IntegrationPlan,
+    auth: &Authentication,
+) -> Option<reqwest::Client> {
+    remote_client(&source_grant_name(plan, auth)?)
+}
+
+pub(crate) fn remote_destination_client(
+    plan: &IntegrationPlan,
+    destination: &HttpDestination,
+    auth: &Authentication,
+) -> Option<reqwest::Client> {
+    remote_client(&grant_name(plan, destination, auth))
 }
 
 pub(crate) fn enrichment_grant_name(plan: &IntegrationPlan) -> Option<String> {

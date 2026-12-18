@@ -79,3 +79,5 @@ git diff --check
 ```
 
 The real daemon/SQLite fixture captures 14 loopback calls across five records and two sinks: success at A, bearer 401 followed by rotation and process restart at B, lost acknowledgment and same-key retry, 503 exhaustion, terminal 403 and an unfollowed redirect. It asserts call counts, correlation/framing, keys, backoff, old revision retention, scoped credential denial, invalid reload, proxy bypass, and redaction (including the DB/WAL). Focused core tests also exercise canonical retention and path-specific rejection. See the owner handoff for actual platform results.
+
+See [scoped outbound HTTPS](remote-https.md) for the separately opted-in compiled HTTP profile and its exact support boundary; this document describes the original loopback policy.

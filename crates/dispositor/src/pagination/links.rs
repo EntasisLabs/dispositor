@@ -123,7 +123,10 @@ pub(super) fn scoped(base: &Url, current: &Url, raw: &str) -> Result<Url> {
     {
         return Err(INVALID);
     }
-    if let Some(absolute) = raw.strip_prefix("http://") {
+    if let Some(absolute) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    {
         // Reject host aliases, userinfo (even empty) and invalid ports before
         // the WHATWG parser can normalize them into a trusted origin.
         let authority = absolute.split(['/', '?']).next().ok_or(INVALID)?;
