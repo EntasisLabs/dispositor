@@ -130,7 +130,14 @@ impl IntegrationPlan {
         }
     }
     pub(crate) fn with_http_forwarding(
+        self,
+        policies: BTreeMap<String, HttpForwarding>,
+    ) -> Result<Self, String> {
+        self.with_http_policies(None, policies)
+    }
+    pub(crate) fn with_http_policies(
         mut self,
+        source: Option<HttpSourcePolicy>,
         policies: BTreeMap<String, HttpForwarding>,
     ) -> Result<Self, String> {
         if policies
@@ -139,6 +146,7 @@ impl IntegrationPlan {
         {
             return Err("forwarding policy without matching destination".into());
         }
+        self.http_source = source.or(self.http_source);
         self.http_forwarding = policies;
         if !self.has_destination_transforms() || !self.http_forwarding.is_empty() {
             self.validate_compiled_shape()?;
@@ -221,10 +229,10 @@ pub fn decode_retained(json: &str) -> Result<IntegrationPlan, String> {
     let wrapper: CompiledPlan<'_, Docket, HttpReceiverPolicy> =
         serde_json::from_str(json).map_err(|_| "corrupt plan revision")?;
     let mut plan = compile_transports(wrapper.docket, wrapper.native.into_owned())?;
-    if let Some(policy) = wrapper.http_source.into_owned() {
-        plan = plan.with_http_source(policy)?;
-    }
-    plan = plan.with_http_forwarding(wrapper.http_forwarding.into_owned())?;
+    plan = plan.with_http_policies(
+        wrapper.http_source.into_owned(),
+        wrapper.http_forwarding.into_owned(),
+    )?;
     if let Some(policy) = wrapper.http_receiver {
         plan = plan.with_http_receiver(policy)?;
     }

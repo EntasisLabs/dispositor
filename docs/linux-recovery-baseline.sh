@@ -11,7 +11,7 @@ fixture="$PWD/docs/linux-recovery-drill.py"
 tree=$(git rev-parse HEAD^{tree})
 lock=$(sha256sum Cargo.lock | cut -d ' ' -f1)
 image=rabbitmq:4.1.4@sha256:45c46011117e65ff84bd5e48806af3e4c220161a1b6d670f934b5cee6e282711
-for tool in git cargo rustc docker python3 sha256sum timeout clang cmake pkg-config protoc file; do command -v "$tool" >/dev/null; done
+for tool in git cargo rustc docker python3 sha256sum timeout clang cmake pkg-config protoc file openssl; do command -v "$tool" >/dev/null; done
 d=$(mktemp -d "$HOME/dispositor-recovery-XXXXXXXX")
 broker=${d##*/}
 container=''

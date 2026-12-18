@@ -4,7 +4,8 @@ use super::{
     Authentication, Docket, DocketType, Forwarding, Ingress, Job, Plan, ReceiverBinding, Scheduler,
     Server, SpecError,
     receiver::{
-        LoweredForwarding, local_http_url, lower_binding, lower_forwarding, validate_forwarding,
+        LoweredForwarding, local_http_url, lower_binding, lower_forwarding, remote_https_url,
+        validate_forwarding,
     },
 };
 use crate::docket::{
@@ -199,14 +200,18 @@ pub(super) fn lower_job(
         timeout_seconds,
         ..
     } = server.as_deref().unwrap_or(&default_server);
-    if kind != "http" {
-        return Err(invalid("scheduler.server.type", "expected http"));
+    if !matches!(kind.as_str(), "http" | "https") {
+        return Err(invalid("scheduler.server.type", "expected http or https"));
     }
     let (pagination, max_pages) = lower_pagination(pagination)?;
-    if !source_url(&address, pagination.as_ref()) {
+    if !(if kind == "https" {
+        remote_source_url(&address, pagination.as_ref())
+    } else {
+        source_url(&address, pagination.as_ref())
+    }) {
         return Err(invalid(
             "scheduler.server.address",
-            "expected literal loopback HTTP URL without templates, credentials, query or fragment",
+            "expected canonical HTTPS or literal loopback HTTP URL matching type, without templates, credentials, query or fragment",
         ));
     }
     let timeout_seconds = match *timeout_seconds {
@@ -223,6 +228,12 @@ pub(super) fn lower_job(
         .map(lower_auth)
         .transpose()?
         .flatten();
+    if kind == "https" && authentication.is_none() {
+        return Err(invalid(
+            "scheduler.server.authentication",
+            "HTTPS requires an approved credential reference",
+        ));
+    }
     let LoweredForwarding {
         destinations,
         policies,
@@ -250,15 +261,17 @@ pub(super) fn lower_job(
         },
     )
     .and_then(|p| {
-        p.with_http_source(HttpSourcePolicy {
-            timeout_seconds,
-            authentication,
-            pagination,
-            date_window: date_window.cloned(),
-            enrichment: None,
-        })
+        p.with_http_policies(
+            Some(HttpSourcePolicy {
+                timeout_seconds,
+                authentication,
+                pagination,
+                date_window: date_window.cloned(),
+                enrichment: None,
+            }),
+            policies,
+        )
     })
-    .and_then(|p| p.with_http_forwarding(policies))
     .map_err(SpecError)
 }
 
@@ -346,6 +359,17 @@ pub(super) fn lower_pagination(
         }),
         p.max_pages,
     ))
+}
+
+fn remote_source_url(raw: &str, pagination: Option<&Pagination>) -> bool {
+    remote_https_url(raw)
+        && match pagination {
+            None => true,
+            Some(Pagination::LinkHeader { size } | Pagination::Cursor { size, .. }) => {
+                (1..=100).contains(size)
+            }
+            Some(Pagination::OffsetLimit { size, path, .. }) => !path && (1..=100).contains(size),
+        }
 }
 
 fn source_url(raw: &str, pagination: Option<&Pagination>) -> bool {
@@ -457,10 +481,16 @@ pub fn validate_poller_plan(plan: &IntegrationPlan) -> Result<(), SpecError> {
             "expected a bounded poller without receiver",
         ));
     }
-    if !source_url(&poll.url, source.pagination.as_ref()) {
+    if !source_url(&poll.url, source.pagination.as_ref())
+        && !(remote_source_url(&poll.url, source.pagination.as_ref())
+            && source.authentication.is_some()
+            && source.enrichment.is_none()
+            && source.date_window.is_none()
+            && plan.matrix_pair().is_none())
+    {
         return Err(invalid(
             "scheduler.server.address",
-            "expected literal loopback HTTP URL",
+            "expected loopback HTTP or scoped authenticated HTTPS (no matrix, enrichment, date window or path pagination)",
         ));
     }
     if let Some(window) = &source.date_window {

@@ -233,7 +233,7 @@ pub(super) fn lower_forwarding(forwarding: &Forwarding) -> Result<LoweredForward
     let mut forwarding = BTreeMap::new();
     let mut native_destinations = BTreeMap::new();
     for (index, destination) in destinations.iter().enumerate() {
-        if destination.kind != "http" {
+        if !matches!(destination.kind.as_str(), "http" | "https") {
             native_destinations.insert(
                 destination.name.clone(),
                 super::forwarding::lower_native(index, destination)?,
@@ -334,10 +334,14 @@ pub(super) fn validate_forwarding(plan: &IntegrationPlan) -> Result<(), SpecErro
     }
     for (i, destination) in d.destinations.iter().enumerate() {
         let path = format!("forwarding.destinations[{i}]");
-        if !local_http_url(&destination.url) {
+        let policy = plan.http_forwarding(&destination.id);
+        if !local_http_url(&destination.url)
+            && !(remote_https_url(&destination.url)
+                && policy.is_some_and(|p| p.authentication.is_some()))
+        {
             return Err(invalid(
                 &format!("{path}.url"),
-                "expected literal loopback HTTP URL",
+                "expected literal loopback HTTP or scoped authenticated HTTPS URL",
             ));
         }
         if let Some(policy) = plan.http_forwarding(&destination.id) {
@@ -347,6 +351,25 @@ pub(super) fn validate_forwarding(plan: &IntegrationPlan) -> Result<(), SpecErro
         }
     }
     Ok(())
+}
+
+/// Exact canonical endpoint; no URL credentials, query, path normalization, or templates.
+pub(super) fn remote_https_url(raw: &str) -> bool {
+    raw.starts_with("https://")
+        && raw.len() <= 2048
+        && raw.is_ascii()
+        && !raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b"{}\\$@".contains(&b))
+        && Url::parse(raw).is_ok_and(|url| {
+            url.as_str() == raw
+                && url.host().is_some()
+                && url.port_or_known_default().is_some_and(|p| p != 0)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
 }
 
 pub(super) fn local_http_url(raw: &str) -> bool {
