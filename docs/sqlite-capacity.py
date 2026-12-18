@@ -37,7 +37,7 @@ def percentiles(values):
             for p in (50, 95, 99)} | {'n': len(values)}
 
 
-def run(binary, root, name, size, destinations, mapped, workers, clients, latency, pattern, count=24):
+def run(binary, root, name, size, destinations, mapped, workers, clients, latency, pattern, count=24, guest=None):
     root.mkdir(mode=0o700)
     start = CLOCK()
     events, admissions, samples = [], [], []
@@ -65,6 +65,7 @@ def run(binary, root, name, size, destinations, mapped, workers, clients, latenc
                 delay = 11 if ambiguous else latency
                 event = {'arrival': CLOCK()-start, 'target': self.path, 'key': key, 'run': run_id,
                          'sha256': hashlib.sha256(wire).hexdigest(), 'bytes': len(wire),
+                         'body': json.loads(wire),
                          'status_planned': status, 'accepted_at': None, 'response_written_at': None,
                          'ambiguous': ambiguous, 'response_error': None}
                 events.append(event)
@@ -96,14 +97,25 @@ def run(binary, root, name, size, destinations, mapped, workers, clients, latenc
               'transform': REF, 'destinations': [{'id': f'd{i}', 'url': f'http://127.0.0.1:{server.server_port}/d{i}',
                   **({'transform': REF} if mapped else {})} for i in range(destinations)]}
     docket = root / 'docket.json'
-    docket.write_text(json.dumps(config))
     env = {'PATH': os.defpath, 'HOME': str(root), 'LANG': 'C', 'NO_PROXY': '127.0.0.1'}
+    command = 'run-native-fixture'
+    if guest:
+        script = root/'echo.gr'
+        script.write_text('import projection from "example/projection"\nquery BenchEcho($input: Any) { projection.emit(value: $input.payload) }\n')
+        published = json.loads(subprocess.check_output([str(binary), 'bundle-publish', str(root/'bundles'),
+                               str(script), 'BenchEcho', 'projection', 'emit', str(guest)], env=env, timeout=30))
+        config['transform'] = {'entrypoint': 'BenchEcho', 'artifact_digest': published['artifact_digest']}
+        policy = root/'policy.json'
+        policy.write_text(json.dumps({published['module_digest']: ['projection.emit']}))
+        env.update(DISPOSITOR_BUNDLE_DIR=str(root/'bundles'), DISPOSITOR_MODULE_POLICY=str(policy))
+        command = 'run'
+    docket.write_text(json.dumps(config))
 
     def launch():
         nonlocal proc, origin
         log = root / f'daemon-{len(epochs)}.log'
         with log.open('wb') as out:
-            proc = subprocess.Popen([str(binary), 'run-native-fixture', str(docket), str(db),
+            proc = subprocess.Popen([str(binary), command, str(docket), str(db),
                                      '127.0.0.1:0', str(workers)], env=env, stdout=out, stderr=subprocess.STDOUT)
         epochs.append({'pid': proc.pid, 'start': CLOCK()-start})
         until = CLOCK()+10
@@ -187,7 +199,7 @@ def run(binary, root, name, size, destinations, mapped, workers, clients, latenc
         submit(-1)
         wait_complete(destinations)
         with lock:
-            mode = 'outage' if pattern == 'outage' else 'ambiguous' if pattern == 'ambiguous' else 'healthy'
+            mode = 'outage' if pattern in ('outage', 'recover') else 'ambiguous' if pattern == 'ambiguous' else 'healthy'
         workload_start = CLOCK()-start
         with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
             futures = []
@@ -201,8 +213,8 @@ def run(binary, root, name, size, destinations, mapped, workers, clients, latenc
             for f in futures:
                 f.result(timeout=8)
         workload_end = CLOCK()-start
-        if pattern == 'outage':
-            until = CLOCK()+3
+        if pattern in ('outage', 'recover'):
+            until = CLOCK()+(3 if pattern == 'outage' else 0)
             while CLOCK() < until:
                 sample()
                 time.sleep(.1)
@@ -219,7 +231,7 @@ def run(binary, root, name, size, destinations, mapped, workers, clients, latenc
             launch()
         else:
             recovery_at = workload_end
-        final_jobs = wait_complete((count+1)*destinations, allow_dead=pattern == 'outage')
+        final_jobs = wait_complete((count+1)*destinations, allow_dead=pattern in ('outage', 'recover'))
     except Exception as exc:
         failure.append(repr(exc))
     finally:
@@ -245,20 +257,23 @@ def run(binary, root, name, size, destinations, mapped, workers, clients, latenc
     for e in observed:
         groups[(e['run'], e['target'])].append(e)
     for (rid, target), rows in groups.items():
+        if any(e['body'] != by_run[rid]['expected_output'] for e in rows):
+            failure.append(f'payload mismatch {rid}/{target}')
         if len({(e['key'], e['sha256']) for e in rows}) != 1 or not rows[0]['key']:
             failure.append(f'unstable wire identity {rid}/{target}')
     if len(measured) != count or len(by_run) != count or len(logical) != expected:
         failure.append('incomplete admission or inspection')
     if pattern != 'outage' and len(first) != expected:
         failure.append('missing accepted receiver effects')
-    if pattern == 'ambiguous' and not any(e['ambiguous'] for e in observed):
-        failure.append('no ambiguous receiver attempt')
-    if pattern == 'outage' and not any(e['status_planned'] == 503 for e in observed):
+    if pattern == 'ambiguous' and (len(effects) <= len(first) or not any(
+            a['delivery_evidence'] == 'unknown_remote_outcome' for j in logical for a in j['attempt_history'])):
+        failure.append('missing ambiguous retry effect or durable evidence')
+    if pattern in ('outage', 'recover') and not any(e['status_planned'] == 503 for e in observed):
         failure.append('no observed outage')
     done = samples[-1]['at'] if samples else None
     elapsed = done-workload_start if done and workload_start is not None else None
     result = {'scenario': name, 'configuration': {'padding_bytes': size, 'destinations': destinations,
-              'independent_native_echo': mapped, 'workers': workers, 'clients': clients,
+              'independent_native_echo': mapped, 'transform': 'Grapheme/WASI echo' if guest else 'native echo', 'workers': workers, 'clients': clients,
               'receiver_latency_s': latency, 'pattern': pattern, 'records': count, 'warmup_records': 1},
               'errors': failure, 'offered_inputs': count, 'admitted_inputs': len(by_run),
               'expected_logical_deliveries': expected, 'inspected_logical_deliveries': len(logical),
@@ -269,7 +284,7 @@ def run(binary, root, name, size, destinations, mapped, workers, clients, latenc
               'without_observed_acceptance': expected-len(first), 'without_wire_observation': expected-len(groups),
               'admission_ms': percentiles([a['finished']-a['sent'] for a in measured if a['http']==202]),
               'first_effect_e2e_ms': percentiles([e['accepted_at']-by_run[e['run']]['sent'] for e in first.values()]),
-              'elapsed_s': elapsed, 'admitted_records_per_s': len(by_run)/elapsed if elapsed else None,
+              'elapsed_s': elapsed, 'workload_start': workload_start, 'workload_end': workload_end, 'recovery_at': recovery_at, 'admitted_records_per_s': len(by_run)/elapsed if elapsed else None,
               'unique_effects_per_s': len(first)/elapsed if elapsed else None,
               'drain_s': done-recovery_at if done and recovery_at is not None else None,
               'peak_sampled_pending_jobs': max((s['pending_jobs'] for s in samples), default=None),
@@ -289,11 +304,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--guest', type=Path, required=True, help='exact-head packaged WASI projection guest')
     parser.add_argument('--repetitions', type=int, choices=(1,2,3), default=2)
     args = parser.parse_args()
     if os.uname().sysname != 'Linux':
         parser.error('Linux only')
     binary = args.binary.resolve(strict=True)
+    guest = args.guest.resolve(strict=True)
     out = args.output.resolve()
     out.mkdir(mode=0o700)
     source = Path(__file__).resolve().parent.parent
@@ -302,7 +319,7 @@ def main():
     if cmd('git','status','--porcelain'):
         raise RuntimeError('source must be clean')
     metadata = {'head': cmd('git','rev-parse','HEAD'), 'tree': cmd('git','rev-parse','HEAD^{tree}'),
-                'binary_sha256': cmd('sha256sum',str(binary)), 'lock_sha256': cmd('sha256sum','Cargo.lock'),
+                'binary_sha256': cmd('sha256sum',str(binary)), 'guest_sha256': cmd('sha256sum',str(guest)), 'lock_sha256': cmd('sha256sum','Cargo.lock'),
                 'uname': cmd('uname','-a'), 'cpu': cmd('lscpu'), 'memory': cmd('free','-b'),
                 'filesystem': cmd('findmnt','-T',str(out),'-o','SOURCE,FSTYPE,OPTIONS'),
                 'os': Path('/etc/os-release').read_text(), 'rustc': cmd('rustc','-vV'),
@@ -317,6 +334,8 @@ def main():
         ('mapped', 128, 4, True, 4, 8, .005, 'burst', 24),
         ('serial', 128, 2, False, 1, 1, .005, 'burst', 24),
         ('slow', 128, 2, False, 4, 8, .15, 'burst', 24),
+        ('wasm', 128, 2, False, 4, 8, .005, 'burst', 24, guest),
+        ('recover', 128, 2, False, 4, 8, .15, 'recover', 24),
         ('outage', 128, 2, False, 4, 8, .005, 'outage', 24),
         ('ambiguous', 128, 2, False, 4, 4, .005, 'ambiguous', 4),
         ('restart', 128, 2, False, 2, 8, .5, 'restart', 16),

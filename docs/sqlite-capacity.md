@@ -1,6 +1,6 @@
 # Single SQLite owner: bounded capacity and recovery evidence
 
-This benchmark is a synthetic, Linux-only experiment, not a load-testing service or a production sizing recommendation. Every scenario starts one actual `dispositord run-native-fixture` daemon with a fresh SQLite ledger and a loopback receiver. No production credentials, endpoints or state are used. The fixture performs native echo, not a Grapheme/WASM workload. Independent mapping compares four native mapping invocations and their durable handoffs against one shared invocation for four destinations: this is a transform-work amplification comparison, **not** a calibrated CPU-cost sweep.
+This benchmark is a synthetic, Linux-only experiment, not a load-testing service or a production sizing recommendation. Every scenario starts one actual `dispositord run-native-fixture` daemon with a fresh SQLite ledger and a loopback receiver. No production credentials, endpoints or state are used. Most scenarios use native echo; one compares a real pinned Grapheme/WASI echo mapping with the native burst using the same payload and fan-out. Independent mapping compares four native mapping invocations and their durable handoffs against one shared invocation for four destinations: this is a transform-work amplification comparison, **not** a calibrated CPU-cost sweep.
 
 ## Reproduce
 
@@ -10,11 +10,13 @@ On a prepared Linux runner with sufficient disk and memory, no concurrent builds
 umask 077
 out=$(mktemp -d "$HOME/dispositor-capacity-XXXXXXXX")
 timeout --kill-after=20s 60m python3 -u docs/sqlite-capacity.py \
-  /absolute/baseline/target/debug/dispositord "$out/results" --repetitions 2 \
+  /absolute/baseline/target/debug/dispositord "$out/results" --guest /absolute/packaged/projection.wasm --repetitions 2 \
   > "$out/transcript.jsonl" 2> "$out/errors.log"
 ```
 
-The matrix varies padding, fan-out, shared versus independently durable native mapping, worker/client concurrency and receiver delay. Each fresh ledger gets one excluded warm-up record. The paced case offers one record every 150ms; all other normal cases submit a finite burst. The 503 case holds rejection throughout paced admission and three additional seconds (some deliveries may exhaust the fixed native retry budget); after restoration, remaining retryable work drains, but dead letters are not auto-resumed. The ambiguous case records an acceptance before intentionally withholding the HTTP response beyond the daemon's ten-second timeout; the fixture deliberately does not deduplicate. The restart case uses SIGKILL with pending work, then opens the same ledger without resubmission. Per-case wall deadline is 150s for drain, with bounded HTTP and process waits; the outer timeout bounds the full command. Results and logs are retained, not automatically removed.
+Use the exact-head `scripts/package-orders-demo.sh` package and locate the projection guest in `orders-demo/bundles/blobs/` by the `module_digest` in `orders-demo/billing.json` (strip `sha256:`). The benchmark republishes an identity Grapheme query with only that reviewed guest granted.
+
+The matrix varies padding, fan-out, shared versus independently durable native mapping, worker/client concurrency and receiver delay. Each fresh ledger gets one excluded warm-up record. The paced case offers one record every 150ms; all other normal cases submit a finite burst. The short recovery case uses a slow rejecting receiver until burst admission finishes, then restores health; it records any remaining retryable work and dead letters separately. The prolonged 503 case holds rejection throughout paced admission and three additional seconds (some deliveries may exhaust the fixed native retry budget); after restoration, remaining retryable work drains, but dead letters are not auto-resumed. The ambiguous case records an acceptance before intentionally withholding the HTTP response beyond the daemon's ten-second timeout; the fixture deliberately does not deduplicate. The restart case uses SIGKILL with pending work, then opens the same ledger without resubmission. Per-case wall deadline is 150s for drain, with bounded HTTP and process waits; the outer timeout bounds the full command. Results and logs are retained, not automatically removed.
 
 ## Interpretation
 
