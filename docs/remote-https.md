@@ -68,3 +68,12 @@ No schema or dependency changes. Legacy plan serialization is preserved; scope c
 ## Verification
 
 On Linux with Python 3 and OpenSSL CLI, run `cargo test --locked -p dispositord --test p01_receiver scoped_remote_https_poll_and_delivery -- --nocapture`. The disposable fixture generates a CA and TLS server certificate, uses synthetic keys, separate out-of-scope TLS receiver and no network services beyond loopback. Run the exact candidate's [Linux recovery baseline](linux-recovery-baseline.md) for broader regression coverage. This procedure is not a passing report; see the candidate PR's actual evidence.
+
+The controlled end-to-end TLS fixture exercises this specific matrix through the compiled poller, pinned WASM, durable ledger and real HTTP endpoints (not a mock HTTP client):
+
+| Source GET authentication | Source pagination | Destination POST authentication | Rotation scenario |
+|---|---|---|---|
+| API key | Two-page Link-header | Bearer | Source file replaced for a subsequent independent poll; destination 401, durable retry, restart and atomic replacement preserve delivery keys and payloads |
+| Bearer | Two-page Link-header | API key | Source file replaced for a subsequent independent poll; destination 401 is permanently rejected, then a fresh independent poll uses the replacement destination key |
+
+Both rows check correct headers and absence of the other auth header, denied source URL and destination name grants before ledger creation, proxy bypass, cross-origin and same-origin different-path pagination denial, source/destination redirect denial, and source TLS rejection for an untrusted CA, wrong certificate name and expired leaf. The test checks synthetic secret absence from inspected status, host logs and SQLite files. The matrix does not assert that every scheme pairing, PUT/PATCH, receiver-to-remote forwarding, non-Link pagination, destination-specific invalid certificate case, public CA or external service has been exercised over TLS. Source and API-key destination replacement scenarios use fresh ledgers, not recovery of exhausted jobs. The supported profile and threat model above are unchanged.

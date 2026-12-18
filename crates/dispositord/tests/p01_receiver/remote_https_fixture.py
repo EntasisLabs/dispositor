@@ -6,9 +6,11 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 
 root = pathlib.Path(sys.argv[1])
+source_scheme, dest_scheme = sys.argv[2:]
 
 def openssl(*args):
     subprocess.run(['openssl', *args], cwd=root, check=True,
@@ -25,6 +27,26 @@ openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key'
         '-CAcreateserial', '-days', '2', '-extfile', 'ext', '-out', 'server.pem')
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(root / 'server.pem', root / 'server.key')
+# Separate bad leaves signed by the same trusted CA: isolate name and expiry.
+def bad_leaf(name, san, days):
+    (root / 'ext').write_text(f'subjectAltName={san}\n'
+                              'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n')
+    openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+            '-CAcreateserial', '-days', days, '-extfile', 'ext', '-out', f'{name}.pem')
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(root / f'{name}.pem', root / 'server.key')
+    return ctx
+
+bad_contexts = {'wrong-name': bad_leaf('wrong-name', 'IP:127.0.0.2', '2'),
+                'expired': bad_leaf('expired', 'IP:127.0.0.1', '0')}
+time.sleep(1.1)  # zero-day leaf must be past its notAfter second
+
+def select_cert(sock, _name, _context):
+    mode = (root / 'mode').read_text()
+    if mode in bad_contexts:
+        sock.context = bad_contexts[mode]
+
+context.sni_callback = select_cert
 lock = threading.Lock()
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -48,7 +70,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.event('denied-target')
             return self.reply(403)
         mode = (root / 'mode').read_text()
-        ok = self.headers.get('X-API-Key') == 'REMOTE-SYNTHETIC-API' and not self.headers.get('Authorization')
+        expected = 'REMOTE-SYNTHETIC-SOURCE-ROTATED' if mode == 'rotated-source' else 'REMOTE-SYNTHETIC-API'
+        if source_scheme == 'bearer':
+            ok = self.headers.get('Authorization') == f'Bearer {expected}' and not self.headers.get('X-API-Key')
+        else:
+            ok = self.headers.get('X-API-Key') == expected and not self.headers.get('Authorization')
         self.event('poll', auth_ok=ok, query=urllib.parse.urlsplit(self.path).query)
         if not ok:
             return self.reply(403)
@@ -68,11 +94,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.event('denied-target')
             return self.reply(403)
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        auth = self.headers.get('Authorization')
-        old = auth == 'Bearer REMOTE-SYNTHETIC-OLD'
-        fresh = auth == 'Bearer REMOTE-SYNTHETIC-NEW'
+        if dest_scheme == 'bearer':
+            auth = self.headers.get('Authorization')
+            prefix = 'Bearer '
+            other_absent = not self.headers.get('X-API-Key')
+        else:
+            auth = self.headers.get('X-API-Key')
+            prefix = ''
+            other_absent = not self.headers.get('Authorization')
+        old = auth == prefix + 'REMOTE-SYNTHETIC-OLD'
+        fresh = auth == prefix + 'REMOTE-SYNTHETIC-NEW'
         mode = (root / 'mode').read_text()
-        self.event('sink', old=old, fresh=fresh, api_absent=not self.headers.get('X-API-Key'),
+        self.event('sink', old=old, fresh=fresh, other_auth_absent=other_absent,
                    key=self.headers.get('Idempotency-Key'), body=body)
         if mode == 'dest-redirect':
             return self.reply(307, Location=trap_url)

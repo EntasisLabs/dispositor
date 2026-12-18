@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 
 const API: &str = "REMOTE-SYNTHETIC-API";
+const ROTATED: &str = "REMOTE-SYNTHETIC-SOURCE-ROTATED";
 const OLD: &str = "REMOTE-SYNTHETIC-OLD";
 const NEW: &str = "REMOTE-SYNTHETIC-NEW";
 
@@ -29,6 +30,12 @@ fn events(dir: &Path) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_remote_https_poll_and_delivery() {
+    for (source_scheme, dest_scheme) in [("api_key", "bearer"), ("bearer", "api_key")] {
+        exercise_profile(source_scheme, dest_scheme).await;
+    }
+}
+
+async fn exercise_profile(source_scheme: &str, dest_scheme: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let reference = publish(dir, "a", DIGEST_A);
@@ -43,6 +50,8 @@ async fn scoped_remote_https_poll_and_delivery() {
         Command::new("python3")
             .arg(fixture)
             .arg(dir)
+            .arg(source_scheme)
+            .arg(dest_scheme)
             .spawn()
             .unwrap(),
     );
@@ -63,11 +72,11 @@ async fn scoped_remote_https_poll_and_delivery() {
     write_private(&dest_secret, OLD);
     let source_grant = grant(
         "SOURCE",
-        &["fixture", "sample", &source, "api_key", "approved"],
+        &["fixture", "sample", &source, source_scheme, "approved"],
     );
     let dest_grant = grant(
         "EGRESS",
-        &["fixture", "sample", "sink", &dest, "bearer", "approved"],
+        &["fixture", "sample", "sink", &dest, dest_scheme, "approved"],
     );
     let yaml = format!(
         r#"name: sample
@@ -81,13 +90,13 @@ scheduler:
     name: fixture
     type: https
     address: {source}
-    authentication: {{type: api_key, secret_env: approved}}
+    authentication: {{type: {source_scheme}, secret_env: approved}}
 forwarding:
   destinations:
     - name: sink
       type: https
       url: {dest}
-      authentication: {{type: bearer, credential_ref: approved}}
+      authentication: {{type: {dest_scheme}, credential_ref: approved}}
       retry_policy: {{max_attempts: 4, backoff_strategy: exponential, initial_delay_seconds: 5, max_delay_seconds: 5}}
 "#
     );
@@ -96,26 +105,36 @@ forwarding:
         &package,
         &json!({"docket_yaml":yaml,"binding":{"version":1,"tenant":"fixture","entrypoint":reference["entrypoint"],"bundle_digest":reference["artifact_digest"]}}),
     );
-    let command = |db: &Path, ca: bool, scoped: bool| {
+    let command = |db: &Path, ca: bool, denied_scope: Option<&str>| {
         let mut cmd = cli(dir);
         cmd.arg("run-keryx-poller")
             .arg(&package)
             .arg(db)
             .args(["127.0.0.1:0", "1"])
-            .env(&dest_grant, &dest_secret)
             .env(format!("{dest_grant}_CA"), dir.join("ca.pem"))
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("https_proxy", "http://127.0.0.1:1")
             .env("ALL_PROXY", "http://127.0.0.1:1")
             .env_remove("NO_PROXY")
             .env_remove("no_proxy");
-        if scoped {
+        if denied_scope != Some("destination") {
+            cmd.env(&dest_grant, &dest_secret);
+        } else {
+            cmd.env_remove(&dest_grant).env(
+                grant(
+                    "EGRESS",
+                    &["fixture", "sample", "other", &dest, dest_scheme, "approved"],
+                ),
+                &dest_secret,
+            );
+        }
+        if denied_scope != Some("source") {
             cmd.env(&source_grant, &source_secret);
         } else {
             cmd.env_remove(&source_grant).env(
                 grant(
                     "SOURCE",
-                    &["fixture", "sample", &dest, "api_key", "approved"],
+                    &["fixture", "sample", &dest, source_scheme, "approved"],
                 ),
                 &source_secret,
             );
@@ -127,15 +146,29 @@ forwarding:
         }
         cmd
     };
-    let denied = dir.join("denied.db");
-    let error = stderr(command(&denied, true, false).output().unwrap());
-    assert!(error.contains("no usable approved local credential"));
-    assert!(!error.contains(API) && !denied.exists());
-    assert!(events(dir).is_empty());
+    for (scope, diagnostic) in [
+        ("source", "scheduler.server.authentication.secret_env"),
+        (
+            "destination",
+            "forwarding.destinations[0].authentication.credential_ref",
+        ),
+    ] {
+        let denied = dir.join(format!("denied-{scope}.db"));
+        let error = stderr(command(&denied, true, Some(scope)).output().unwrap());
+        assert!(
+            error.contains(diagnostic) && error.contains("no usable approved local credential"),
+            "{error}"
+        );
+        assert!(!error.contains(API) && !error.contains(OLD) && !denied.exists());
+        assert!(events(dir).is_empty());
+        eprintln!(
+            "HTTPS fixture {source_scheme}/{dest_scheme}: denied {scope} grant before ledger creation"
+        );
+    }
     let log = dir.join("host.log");
     let start = |db: &Path, ca| {
         Host(
-            command(db, ca, true)
+            command(db, ca, None)
                 .stdout(Stdio::null())
                 .stderr(fs::File::create(&log).unwrap())
                 .spawn()
@@ -143,14 +176,32 @@ forwarding:
         )
     };
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    for (mode, ca, expected) in [
+    let mut modes = vec![
         ("good", true, "Succeeded"),
         ("cross-link", true, "DeadLetter"),
         ("path-link", true, "DeadLetter"),
         ("source-redirect", true, "DeadLetter"),
         ("dest-redirect", true, "DeadLetter"),
         ("invalid-cert", false, "DeadLetter"),
-    ] {
+        ("wrong-name", true, "DeadLetter"),
+        ("expired", true, "DeadLetter"),
+    ];
+    if dest_scheme == "api_key" {
+        modes.insert(0, ("api-rejected", true, "DeadLetter"));
+    }
+    modes.insert(
+        if dest_scheme == "api_key" { 2 } else { 1 },
+        ("rotated-source", true, "Succeeded"),
+    );
+    for (mode, ca, expected) in modes {
+        if mode == "rotated-source" {
+            write_private(&source_secret, ROTATED);
+        } else {
+            write_private(&source_secret, API);
+        }
+        if dest_scheme == "api_key" && mode == "good" {
+            write_private(&dest_secret, NEW);
+        }
         fs::write(dir.join("mode"), mode).unwrap();
         fs::write(dir.join("events"), "").unwrap();
         let db = dir.join(format!("{mode}.db"));
@@ -172,7 +223,7 @@ forwarding:
                     .unwrap()
             )
         };
-        if mode == "good" {
+        if mode == "good" && dest_scheme == "bearer" {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !events(dir)
                 .iter()
@@ -210,12 +261,10 @@ forwarding:
         let status = loop {
             let status = inspect(&http, &base(&log)).await;
             let jobs = status["jobs"].as_array().unwrap();
-            let done = if mode == "good" {
-                jobs.iter()
-                    .filter(|j| j["kind"] == "delivery" && j["state"] == expected)
-                    .count()
-                    == 2
-            } else if mode == "dest-redirect" {
+            let done = if matches!(
+                mode,
+                "good" | "rotated-source" | "api-rejected" | "dest-redirect"
+            ) {
                 jobs.iter()
                     .filter(|j| j["kind"] == "delivery" && j["state"] == expected)
                     .count()
@@ -234,11 +283,21 @@ forwarding:
         let polls: Vec<_> = calls.iter().filter(|e| e["event"] == "poll").collect();
         let sinks: Vec<_> = calls.iter().filter(|e| e["event"] == "sink").collect();
         assert!(polls.iter().all(|e| e["auth_ok"] == true));
-        assert!(sinks.iter().all(|e| e["api_absent"] == true));
+        assert!(sinks.iter().all(|e| e["other_auth_absent"] == true));
         match mode {
-            "good" => {
+            "good" | "rotated-source" => {
                 assert_eq!(polls.len(), 2);
                 assert_eq!(sinks.iter().filter(|e| e["fresh"] == true).count(), 2);
+                let expected_old = if mode == "good" && dest_scheme == "bearer" {
+                    2
+                } else {
+                    0
+                };
+                assert_eq!(sinks.len(), 2 + expected_old);
+                assert_eq!(
+                    sinks.iter().filter(|e| e["old"] == true).count(),
+                    expected_old
+                );
                 for old in sinks.iter().filter(|e| e["old"] == true) {
                     assert!(sinks.iter().any(|e| e["fresh"] == true
                         && e["key"] == old["key"]
@@ -249,13 +308,29 @@ forwarding:
                 assert_eq!(polls.len(), 2);
                 assert_eq!(sinks.len(), 2);
             }
-            "invalid-cert" => assert!(calls.is_empty()),
+            "api-rejected" => {
+                assert_eq!(polls.len(), 2);
+                assert_eq!(sinks.len(), 2);
+                assert!(sinks.iter().all(|e| e["old"] == true));
+                assert_eq!(
+                    status["jobs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|j| j["kind"] == "delivery"
+                            && j["state"] == "DeadLetter"
+                            && j["error"] == "delivery permanent rejection")
+                        .count(),
+                    2
+                );
+            }
+            "invalid-cert" | "wrong-name" | "expired" => assert!(calls.is_empty()),
             _ => {
                 assert_eq!(polls.len(), 1);
                 assert!(sinks.is_empty());
             }
         }
-        for marker in [API, OLD, NEW] {
+        for marker in [API, ROTATED, OLD, NEW] {
             assert!(!status.to_string().contains(marker));
             for path in [&log, &db, &db.with_extension("db-wal")] {
                 if let Ok(bytes) = fs::read(path) {
@@ -265,7 +340,7 @@ forwarding:
         }
         drop(host);
         eprintln!(
-            "HTTPS fixture: {mode}: approved poll calls={}, delivery calls={}, no out-of-scope requests",
+            "HTTPS fixture {source_scheme}/{dest_scheme}: {mode}: approved poll calls={}, delivery calls={}, no out-of-scope requests",
             polls.len(),
             sinks.len()
         );
