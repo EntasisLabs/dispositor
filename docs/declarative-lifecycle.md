@@ -35,3 +35,5 @@ cargo test --workspace --locked --offline -j 2
 The P11 tests cover complete-set change/remove/add/rollback, no state or schedule mutation on rejection, reconciliation after reopening between registry commit and schedule projection, queued/child/running cancellation versus drain, and a real HTTP + MLLP daemon cutover with invalid listener collisions, durable ACKs, and last-known-good restart. The date-window integration fixture exercises the same replacement with stored live and historical checkpoints across repeated SDK opens; it asserts the old URLs, windows, revision-tagged payloads and delivery keys. Existing P10 tests exercise native loopback behavior. The five ignored RabbitMQ tests require a disposable broker (see `examples/transports/rabbitmq`) and are not part of the offline workspace command.
 
 See the [P12 local operator contract](p12-operator-tools.md) for drains, cancellation fences across rollback, exact-revision replay, and exclusive owner requirements.
+
+The opt-in [live operator v1 contract](live-operator.md) uses the same intake guard and Stasis exact-cycle resume. It does not change desired-set publication, retirement or rollback semantics.

@@ -1101,3 +1101,242 @@ async fn matrix_watcher_rolls_back_during_schedule_projection_fault() {
 async fn plain_watcher_rolls_back_during_schedule_projection_fault() {
     scheduled_docket_rollback("run-native-fixture").await;
 }
+
+#[tokio::test]
+async fn live_operator_resume_keeps_other_integration_running() {
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::{Path as RoutePath, State},
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+    type Calls = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+    async fn sink(
+        State(calls): State<Calls>,
+        RoutePath(route): RoutePath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        let mut calls = calls.lock().unwrap();
+        let first = !calls.iter().any(|(r, _, _)| r == &route);
+        calls.push((
+            route.clone(),
+            headers["Idempotency-Key"].to_str().unwrap().into(),
+            body.to_vec(),
+        ));
+        if route == "one" && first {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::NO_CONTENT
+        }
+    }
+    let calls: Calls = Default::default();
+    let receiver = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = receiver.local_addr().unwrap();
+    let sink_task = tokio::spawn({
+        let calls = calls.clone();
+        async move {
+            axum::serve(
+                receiver,
+                Router::new()
+                    .route("/{route}", post(sink))
+                    .with_state(calls),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let fixture = Fixture::new();
+    let manifest = fixture.dir.path().join("desired.json");
+    let grants = fixture.dir.path().join("operators.json");
+    let token = "a".repeat(64);
+    let reader = "b".repeat(64);
+    let other = "c".repeat(64);
+    let grant = |actor: &str, integration: &str, token: &str, resume: bool| json!({"actor":actor,"tenant":"fixture","integration":integration,"token_sha256":format!("{:x}",Sha256::digest(token.as_bytes())),"resume":resume});
+    fs::write(
+        &grants,
+        json!([
+            grant("alice", "one", &token, true),
+            grant("reader", "one", &reader, false),
+            grant("bob", "two", &other, true)
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let entry = |name: &str| {
+        let docket = format!(
+            "{}receiver: {{type: http, endpoint: '/webhooks/fixture/{name}'}}\nforwarding:\n  destinations:\n    - {{name: sink, type: http, url: 'http://{address}/{name}'}}\n",
+            DOCKET.replace("name: sample", &format!("name: {name}"))
+        );
+        json!({"kind":"receiver","package":{"docket_yaml":docket,"binding":fixture.binding}})
+    };
+    fs::write(
+        &manifest,
+        json!({"version":1,"retirement":"drain","dockets":[entry("one"),entry("two")]}).to_string(),
+    )
+    .unwrap();
+    let cmd = || {
+        let mut c = fixture.cli();
+        c.arg("run-desired")
+            .arg(&manifest)
+            .arg(fixture.dir.path().join("db"))
+            .args(["127.0.0.1:0", "2"])
+            .env("DISPOSITOR_OPERATOR_GRANTS", &grants);
+        c
+    };
+    let (mut host, base) = fixture.start(cmd()).await;
+    let client = reqwest::Client::new();
+    let admit = async |base: &str, route: &str, event: &str| {
+        let reply = client
+            .post(format!("{base}/webhooks/fixture/{route}"))
+            .header("Idempotency-Key", event)
+            .json(&json!({"id":"DO-NOT-ECHO","payload":{"secret":"DO-NOT-ECHO"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status().as_u16(), 202);
+        reply.json::<Value>().await.unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let run = admit(&base, "one", "event-one").await;
+    let view = async |base: &str, run: &str, scope: &str, token: &str| {
+        let response = client
+            .get(format!("{base}/management/v1/fixture/{scope}/runs/{run}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let text = response.text().await.unwrap();
+        assert!(
+            !text.contains("DO-NOT-ECHO")
+                && !text.contains(&address.to_string())
+                && !text.contains(token)
+        );
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let failed = eventual(async || {
+        let v = view(&base, &run, "one", &token).await;
+        v["jobs"]
+            .as_array()?
+            .iter()
+            .find(|row| row["state"] == "DeadLetter" && row["kind"] == "delivery")
+            .cloned()
+    })
+    .await;
+    assert_eq!(
+        failed["attempt_history"][0]["delivery_evidence"],
+        "failed_send"
+    );
+    let empty = view(&base, &run, "two", &other).await;
+    assert!(empty["jobs"].as_array().unwrap().is_empty());
+    assert_eq!(
+        client
+            .get(format!("{base}/inspect"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    let mut action = json!({"request_id":"first","job_id":failed["id"],"revision":failed["revision"],"incarnation":failed["incarnation"],"terminal_cycle":failed["terminal_cycle"],"reason":"recipient_recovered","ack_duplicates":true});
+    let resume = async |base: &str, route: &str, auth: &str, action: &Value| {
+        let r = client
+            .post(format!("{base}/management/v1/fixture/{route}/resume"))
+            .bearer_auth(auth)
+            .json(action)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = r.json::<Value>().await.unwrap();
+        (status, body)
+    };
+    for (scope, auth, status) in [
+        ("one", "invalid", 403),
+        ("one", reader.as_str(), 403),
+        ("one", other.as_str(), 403),
+        ("two", other.as_str(), 404),
+    ] {
+        assert_eq!(resume(&base, scope, auth, &action).await.0, status);
+    }
+    action["ack_duplicates"] = json!(false);
+    assert_eq!(resume(&base, "one", &token, &action).await.0, 400);
+    action["ack_duplicates"] = json!(true);
+    let mut competing = action.clone();
+    competing["request_id"] = json!("competing");
+    let (a, b, peer_run) = tokio::join!(
+        resume(&base, "one", &token, &action),
+        resume(&base, "one", &token, &competing),
+        admit(&base, "two", "peer-one")
+    );
+    assert!(
+        (a.0 == 200 && b.0 == 409) || (a.0 == 409 && b.0 == 200),
+        "{a:?} {b:?}"
+    );
+    let (winner, receipt) = if a.0 == 200 {
+        (&action, a.1)
+    } else {
+        (&competing, b.1)
+    };
+    let final_view = eventual(async || {
+        let v = view(&base, &run, "one", &token).await;
+        v["jobs"]
+            .as_array()?
+            .iter()
+            .find(|row| row["id"] == failed["id"] && row["state"] == "Succeeded")
+            .cloned()
+    })
+    .await;
+    assert_eq!(
+        final_view["attempt_history"][1]["delivery_evidence"],
+        "acknowledged"
+    );
+    assert_eq!(
+        final_view["terminal_cycle"].as_u64().unwrap(),
+        failed["terminal_cycle"].as_u64().unwrap() + 1
+    );
+    eventual(async || {
+        let v = view(&base, &peer_run, "two", &other).await;
+        v["jobs"]
+            .as_array()?
+            .iter()
+            .any(|row| row["kind"] == "delivery" && row["state"] == "Succeeded")
+            .then_some(())
+    })
+    .await;
+    // Treat the original response as lost; kill the daemon and repeat the same request.
+    host.0.kill().unwrap();
+    host.0.wait().unwrap();
+    let (mut host2, base2) = fixture.start(cmd()).await;
+    assert_eq!(resume(&base2, "one", &token, winner).await, (200, receipt));
+    let mut changed = winner.clone();
+    changed["reason"] = json!("retry_requested");
+    assert_eq!(resume(&base2, "one", &token, &changed).await.0, 400);
+    let peer2 = admit(&base2, "two", "peer-two").await;
+    eventual(async || {
+        let v = view(&base2, &peer2, "two", &other).await;
+        v["jobs"]
+            .as_array()?
+            .iter()
+            .any(|row| row["kind"] == "delivery" && row["state"] == "Succeeded")
+            .then_some(())
+    })
+    .await;
+    host2.graceful().await;
+    let calls = calls.lock().unwrap();
+    let one: Vec<_> = calls.iter().filter(|(r, _, _)| r == "one").collect();
+    assert_eq!(one.len(), 2);
+    assert_eq!(one[0], one[1]);
+    assert_eq!(calls.iter().filter(|(r, _, _)| r == "two").count(), 2);
+    let db = rusqlite::Connection::open(fixture.dir.path().join("db")).unwrap();
+    let audit: (i64,i64) = db.query_row("SELECT count(*), sum(result='resumed' AND actor='alice' AND tenant='fixture' AND integration='one' AND reason='recipient_recovered' AND completed_at IS NOT NULL) FROM dispositor_live_resume",[],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(audit, (2, 1));
+    sink_task.abort();
+}

@@ -1,6 +1,8 @@
 //! Redacted operator projections and explicit local controls.
 mod control;
 mod inspect;
+mod live;
+pub use live::{LiveResume, ResumeReceipt};
 
 pub use control::{ControlError, DuplicateRisk, ResumeTicket};
 pub use inspect::{

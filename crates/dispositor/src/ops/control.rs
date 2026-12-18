@@ -60,7 +60,7 @@ impl std::error::Error for ControlError {}
 type Result<T> = std::result::Result<T, ControlError>;
 
 impl Sdk {
-    async fn control_target(&self, id: &str) -> Result<(Job, Work)> {
+    pub(super) async fn control_target(&self, id: &str) -> Result<(Job, Work)> {
         if !job_id(id) {
             return Err(ControlError::InvalidRequest);
         }
@@ -76,7 +76,7 @@ impl Sdk {
         Ok((job, work))
     }
 
-    fn require_supported_operator_mode(&self) -> Result<()> {
+    pub(super) fn require_supported_operator_mode(&self) -> Result<()> {
         if self
             .managed()
             .map_err(|_| ControlError::LedgerUnavailable)?
@@ -99,7 +99,7 @@ impl Sdk {
         Ok(())
     }
 
-    fn retained_operator_plan(&self, revision: &str) -> Result<crate::IntegrationPlan> {
+    pub(super) fn retained_operator_plan(&self, revision: &str) -> Result<crate::IntegrationPlan> {
         self.engine
             .plan(revision)
             .map_err(|_| ControlError::LedgerUnavailable)
@@ -128,7 +128,22 @@ impl Sdk {
         policy: DuplicateRisk,
     ) -> Result<()> {
         let _intake = self.intake.lock().await;
-        let (mut job, work) = self.control_target(ticket.job_id).await?;
+        // An abandoned live request must never attribute an offline/SDK resume.
+        let session = self.engine.rt.job_store.session();
+        session.execute("CREATE TEMP TABLE IF NOT EXISTS dispositor_resume_arm (action_id TEXT PRIMARY KEY)", []).map_err(|_| ControlError::LedgerUnavailable)?;
+        session
+            .execute("DELETE FROM temp.dispositor_resume_arm", [])
+            .map_err(|_| ControlError::LedgerUnavailable)?;
+        let job = self.validate_resume(ticket, policy).await?;
+        self.commit_resume(job).await
+    }
+
+    pub(super) async fn validate_resume(
+        &self,
+        ticket: ResumeTicket<'_>,
+        policy: DuplicateRisk,
+    ) -> Result<Job> {
+        let (job, work) = self.control_target(ticket.job_id).await?;
         if !revision_id(ticket.revision) || ticket.incarnation == 0 || ticket.terminal_cycle == 0 {
             return Err(ControlError::InvalidRequest);
         }
@@ -163,6 +178,10 @@ impl Sdk {
         {
             return Err(ControlError::RevisionCanceled);
         }
+        Ok(job)
+    }
+
+    pub(super) async fn commit_resume(&self, mut job: Job) -> Result<()> {
         // Same transition as Stasis replay_dead_letter, but that API re-reads by
         // ID. Use the pinned native control-plane CAS on this exact snapshot.
         job.state = JobState::Enqueued;
