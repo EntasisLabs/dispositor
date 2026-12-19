@@ -1,33 +1,20 @@
 //! Only compiled by the isolated lab overlay. All runtime work goes through SDK.
 use super::*;
-use stasis_sim::{Exec, Mode, Rng, SimClock, split, trace_hash};
+use stasis_sim::{Exec, Mode, SimClock, trace_hash};
 
 impl Scenario {
     fn from_seed(seed: u64) -> Self {
-        let mut s: Self = serde_json::from_str(include_str!("scenario.json")).unwrap();
-        s.seed = seed;
-        s.run = format!("lab-{seed}");
-        let mut amounts = Rng(split(seed, "amounts"));
-        let mut fault = Rng(split(seed, "fault"));
-        for r in s.pages.iter_mut().flatten() {
-            r.amount = 1 + amounts.below(99) as i64;
-        }
-        s.fault.record = format!("r{}", 1 + fault.below(3));
-        s.fault.destination = ["a", "b"][fault.below(2) as usize].into();
-        // Independent authored ledger structure; oracle computes expected cents
-        // from the input, never the transform implementation or job outputs.
-        for d in &mut s.expected {
-            let amount = s
-                .pages
-                .iter()
-                .flatten()
-                .find(|r| r.id == d.id)
-                .unwrap()
-                .amount;
-            d.cents = amount * 100;
-        }
-        s.validate();
-        s
+        let param = |name: &str, default| {
+            std::env::var(name)
+                .map(|s| s.parse::<usize>().unwrap())
+                .unwrap_or(default)
+        };
+        generation::generate(
+            seed,
+            param("DISPOSITOR_SIM_RECORDS", 3),
+            param("DISPOSITOR_SIM_PAGE_SIZE", 2),
+            param("DISPOSITOR_SIM_FANOUT", 2),
+        )
     }
 }
 
@@ -42,7 +29,12 @@ fn simulated_http(f: &Fixture, req: reqwest::Request) -> reqwest::Response {
                 page_value(f, q.get("cursor").map(String::as_str)).to_string(),
             )
         }
-        ("POST", dest @ ("/a" | "/b")) => {
+        ("POST", dest)
+            if f.scenario
+                .destinations
+                .iter()
+                .any(|d| dest.strip_prefix("/") == Some(d.as_str())) =>
+        {
             assert!(req.url().query().is_none());
             assert!(
                 req.headers()["X-Correlation-Id"]
@@ -75,6 +67,7 @@ impl DeterministicRunner {
             None => Exec::new(s.seed, Mode::Uniform, clock.clone()),
         };
         let f = new_fixture(s.clone());
+        let started = Instant::now();
         let rt = SqliteRuntime::with_dependencies(
             SqliteRuntime::open_memory().unwrap().job_store.session(),
             clock.clone(),
@@ -96,12 +89,21 @@ impl DeterministicRunner {
         assert_eq!(exec.pending_tasks(), 0);
         let result = Arc::new(Mutex::new(None));
         let mut steps = Vec::new();
-        for n in 0..100 {
+        for n in 0..(s.expected.len()
+            + s.pages.iter().map(Vec::len).sum::<usize>()
+            + s.pages.len()
+            + 100)
+        {
             let output = result.clone();
             let sdk = sdk.clone();
             exec.spawn(format!("worker-{n}"), async move {
                 let processed = sdk.process_once("lab-worker").await.unwrap();
-                let i = sdk.inspect().await.unwrap();
+                let done = processed.is_none() && sdk.engine.pending_intake().unwrap() == 0;
+                let i = if done {
+                    Some(inspect_all(&sdk).await)
+                } else {
+                    None
+                };
                 *output.lock().unwrap() = Some((processed, i));
             });
             exec.drive().unwrap();
@@ -111,9 +113,9 @@ impl DeterministicRunner {
                 .take()
                 .expect("worker parked unexpectedly");
             let now = clock.now().timestamp_millis() - EPOCH_MS;
-            steps.push(json!([now, processed, i.states_on_page]));
+            steps.push(json!([now, processed]));
             exec.log(serde_json::to_string(steps.last().unwrap()).unwrap());
-            if i.jobs.iter().all(|j| j.state == "Succeeded") {
+            if let Some(i) = i {
                 // Stasis's detached lease renewers may still be sleeping after
                 // settlement; bounded drain to let them see their stop signals.
                 for _ in 0..100 {
@@ -125,6 +127,9 @@ impl DeterministicRunner {
                 }
                 assert_eq!(exec.pending_tasks(), 0);
                 let o = f.observed.lock().unwrap();
+                artifact("deterministic-last-inspection.json", &json!(i));
+                assert_eq!(read_journal(&f), o.effects);
+                artifact("deterministic-last-attempts.json", &json!(o.attempts));
                 let projection = reconcile(s, &o, &i);
                 exec.log(serde_json::to_string(&projection).unwrap());
                 let choices = exec.choices();
@@ -132,7 +137,7 @@ impl DeterministicRunner {
                     assert_eq!(choices, tape, "inexact replay tape");
                 }
                 let trace = exec.trace();
-                return json!({"scenario":s,"choices":choices,"trace":trace,"sha256":trace_hash(&trace),"projection":projection,"steps":steps,"inspection":i,"attempts":o.attempts});
+                return json!({"scenario":s,"choices":choices,"trace":trace,"sha256":trace_hash(&trace),"projection":projection,"steps":steps,"inspection":i,"attempts":o.attempts,"elapsed_ms":started.elapsed().as_millis()});
             }
             if processed.is_none() {
                 exec.advance(s.fault.recover_at_ms / 1000);
@@ -147,6 +152,7 @@ impl DeterministicRunner {
 #[test]
 fn shared_stasis_tape_replay() {
     let s = Scenario::load();
+    artifact("resolved-scenario.json", &json!(s));
     let a = DeterministicRunner::run(&s, None);
     assert!(
         a["choices"]
@@ -184,7 +190,10 @@ async fn generated_scenario_both_runners() {
         json!(s.pages),
         json!(Scenario::from_seed(seed.wrapping_add(1)).pages)
     );
+    artifact("resolved-scenario.json", &json!(s));
     let a = DeterministicRunner::run(&s, None);
+    artifact("generated-deterministic.json", &a);
+    artifact("generated-tape.json", &a["choices"]);
     let b = DeterministicRunner::run(
         &s,
         Some(serde_json::from_value(a["choices"].clone()).unwrap()),

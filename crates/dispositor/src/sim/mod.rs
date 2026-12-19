@@ -1,5 +1,8 @@
 //! Dev-only reliability lab. No production dependencies or alternate worker.
 use super::*;
+use stasis::ports::outbound::runtime::job_store::JobStore;
+use std::io::Write;
+mod generation;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -30,6 +33,8 @@ struct Scenario {
     seed: u64,
     run: String,
     pages: Vec<Vec<Record>>,
+    #[serde(default = "default_destinations")]
+    destinations: Vec<String>,
     fault: Fault,
     expected: Vec<Delivery>,
 }
@@ -38,6 +43,12 @@ struct Scenario {
 struct Record {
     id: String,
     amount: i64,
+    #[serde(default)]
+    company: String,
+    #[serde(default)]
+    contact: String,
+    #[serde(default)]
+    city: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +71,15 @@ struct Delivery {
     destination: String,
     id: String,
     cents: i64,
+    #[serde(default)]
+    company: String,
+    #[serde(default)]
+    contact: String,
+    #[serde(default)]
+    city: String,
+}
+fn default_destinations() -> Vec<String> {
+    vec!["a".into(), "b".into()]
 }
 impl Scenario {
     fn load() -> Self {
@@ -73,8 +93,18 @@ impl Scenario {
     fn validate(&self) {
         let s = self;
         assert_eq!(s.version, 1);
-        assert_eq!(s.pages.len(), 2);
-        assert!(s.pages.iter().all(|p| !p.is_empty() && p.len() <= 2));
+        assert!((1..=100).contains(&s.pages.len()));
+        assert!((1..=8).contains(&s.destinations.len()));
+        assert_eq!(
+            s.destinations.iter().collect::<BTreeSet<_>>().len(),
+            s.destinations.len()
+        );
+        assert!(
+            s.destinations
+                .iter()
+                .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_alphanumeric()))
+        );
+        assert!(s.pages.iter().all(|p| !p.is_empty() && p.len() <= 100));
         assert_eq!(s.fault.active_at_ms, 0);
         assert!((1000..=5000).contains(&s.fault.recover_at_ms));
         assert_eq!(
@@ -87,7 +117,7 @@ impl Scenario {
             s.expected.len()
         );
         let records = s.pages.iter().flatten().collect::<Vec<_>>();
-        assert_eq!(records.len(), 3);
+
         assert_eq!(
             records.iter().map(|r| &r.id).collect::<BTreeSet<_>>().len(),
             records.len()
@@ -98,11 +128,11 @@ impl Scenario {
                 .all(|r| !r.id.is_empty() && r.amount.checked_mul(100).is_some())
         );
         assert!(records.iter().any(|r| r.id == s.fault.record));
-        assert!(matches!(s.fault.destination.as_str(), "a" | "b"));
-        assert_eq!(s.expected.len(), 6);
+        assert!(s.destinations.contains(&s.fault.destination));
+        assert_eq!(s.expected, generation::ledger(self));
     }
     fn plan(&self, base: &str) -> String {
-        json!({"version":1,"tenant":"lab","integration":"fanout","webhook":true,"transform":{"entrypoint":"cents","artifact_digest":"lab-v1"},"poll":{"url":format!("{base}/poll"),"schedule":"0 * * * * * *","max_pages":2,"max_records_per_page":2},"destinations":[{"id":"a","url":format!("{base}/a")},{"id":"b","url":format!("{base}/b")}]}).to_string()
+        json!({"version":1,"tenant":"lab","integration":"fanout","webhook":true,"transform":{"entrypoint":"cents","artifact_digest":"lab-v1"},"poll":{"url":format!("{base}/poll"),"schedule":"0 * * * * * *","max_pages":self.pages.len(),"max_records_per_page":self.pages.iter().map(Vec::len).max().unwrap()},"destinations":self.destinations.iter().map(|d|json!({"id":d,"url":format!("{base}/{d}")})).collect::<Vec<_>>()}).to_string()
     }
 }
 struct Cents;
@@ -111,7 +141,9 @@ impl contracts::Transform for Cents {
         &self,
         i: contracts::TransformInvocation,
     ) -> Result<Value, contracts::TransformFailure> {
-        Ok(json!({"id": i.record_id, "cents":i.payload["amount"].as_i64().unwrap()*100}))
+        Ok(
+            json!({"id": i.record_id, "cents":i.payload["amount"].as_i64().unwrap()*100,"company":i.payload["company"],"contact":i.payload["contact"],"city":i.payload["city"]}),
+        )
     }
 }
 fn register(sdk: &Sdk) {
@@ -127,6 +159,7 @@ fn register(sdk: &Sdk) {
 fn options() -> Options {
     Options {
         concurrency: 1,
+        max_pending: 100_000,
         ..Default::default()
     }
 }
@@ -158,7 +191,7 @@ struct Attempt {
     duplicate: bool,
     logical_ms: i64,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Observed {
     pages: Vec<String>,
     attempts: Vec<Attempt>,
@@ -170,6 +203,7 @@ struct Fixture {
     logical_ms: AtomicI64,
     observed: Mutex<Observed>,
     start: Instant,
+    journal: Mutex<tempfile::NamedTempFile>,
 }
 async fn page(
     State(f): State<Arc<Fixture>>,
@@ -178,13 +212,9 @@ async fn page(
     Json(page_value(&f, q.get("cursor").map(String::as_str)))
 }
 fn page_value(f: &Fixture, cursor: Option<&str>) -> Value {
-    let (index, label) = match cursor {
-        None => (0, "first"),
-        Some("second") => (1, "second"),
-        other => panic!("unexpected cursor {other:?}"),
-    };
-    f.observed.lock().unwrap().pages.push(label.into());
-    json!({"records":f.scenario.pages[index].iter().map(|r|json!({"id":r.id,"payload":{"amount":r.amount}})).collect::<Vec<_>>(),"next_cursor":if index==0{Some("second")}else{None}})
+    let index = cursor.map(|c| c.parse::<usize>().unwrap()).unwrap_or(0);
+    f.observed.lock().unwrap().pages.push(index.to_string());
+    json!({"records":f.scenario.pages[index].iter().map(|r|json!({"id":r.id,"payload":{"amount":r.amount,"company":r.company,"contact":r.contact,"city":r.city}})).collect::<Vec<_>>(),"next_cursor":(index+1<f.scenario.pages.len()).then(||(index+1).to_string())})
 }
 async fn sink(
     State(f): State<Arc<Fixture>>,
@@ -200,14 +230,23 @@ fn sink_value(f: &Fixture, destination: String, h: &HeaderMap, body: Value) -> S
         destination,
         id: body["id"].as_str().unwrap().into(),
         cents: body["cents"].as_i64().unwrap(),
+        company: body["company"].as_str().unwrap().into(),
+        contact: body["contact"].as_str().unwrap().into(),
+        city: body["city"].as_str().unwrap().into(),
     };
-    assert_eq!(body, json!({"id":delivery.id,"cents":delivery.cents}));
+    assert_eq!(
+        body,
+        json!({"id":delivery.id,"cents":delivery.cents,"company":delivery.company,"contact":delivery.contact,"city":delivery.city})
+    );
     let ms = f.logical_ms.load(Ordering::SeqCst);
     let mut o = f.observed.lock().unwrap();
     let duplicate = if let Some(previous) = o.effects.get(&key) {
         assert_eq!(previous, &delivery);
         true
     } else {
+        let mut journal = f.journal.lock().unwrap();
+        writeln!(journal, "{}", json!([key, delivery])).unwrap();
+        journal.as_file().sync_data().unwrap();
         o.effects.insert(key.clone(), delivery.clone());
         false
     };
@@ -234,12 +273,22 @@ fn sink_value(f: &Fixture, destination: String, h: &HeaderMap, body: Value) -> S
         .push(json!({"event":"sink","elapsed_ms":f.start.elapsed().as_millis(),"status":status}));
     StatusCode::from_u16(status).unwrap()
 }
+fn read_journal(f: &Fixture) -> BTreeMap<String, Delivery> {
+    let journal = std::fs::read_to_string(f.journal.lock().unwrap().path()).unwrap();
+    let persisted: BTreeMap<String, Delivery> = journal
+        .lines()
+        .map(|l| serde_json::from_str::<(String, Delivery)>(l).unwrap())
+        .collect();
+    assert_eq!(journal.lines().count(), persisted.len());
+    persisted
+}
 fn new_fixture(s: Scenario) -> Arc<Fixture> {
     Arc::new(Fixture {
         scenario: s,
         logical_ms: AtomicI64::new(0),
         observed: Mutex::default(),
         start: Instant::now(),
+        journal: Mutex::new(tempfile::NamedTempFile::new().unwrap()),
     })
 }
 async fn fixture(s: Scenario) -> (Arc<Fixture>, String, tokio::task::JoinHandle<()>) {
@@ -268,9 +317,18 @@ fn reconcile(s: &Scenario, o: &Observed, i: &Inspection) -> Value {
         effects, expected,
         "sink effects: loss, unexpected output or duplicate logical effect"
     );
-    assert_eq!(o.pages, ["first", "second"]);
+    assert_eq!(
+        o.pages,
+        (0..s.pages.len())
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+    );
     assert!(i.next_after.is_none());
-    assert!(i.jobs.iter().all(|j| j.state == "Succeeded"), "{i:?}");
+    assert!(
+        i.jobs.iter().all(|j| j.state == "Succeeded"),
+        "nonterminal durable jobs: {:?}",
+        i.states_on_page
+    );
     let delivery_jobs = i
         .jobs
         .iter()
@@ -322,7 +380,8 @@ fn reconcile(s: &Scenario, o: &Observed, i: &Inspection) -> Value {
     }
     let mut counts = BTreeMap::new();
     for a in &o.attempts {
-        assert!(expected.contains(&a.delivery));
+        assert!(expected.binary_search(&a.delivery).is_ok());
+        assert_eq!(o.effects.get(&a.key), Some(&a.delivery));
         *counts.entry(a.delivery.clone()).or_insert(0) += 1;
     }
     for d in &expected {
@@ -371,6 +430,24 @@ fn reconcile(s: &Scenario, o: &Observed, i: &Inspection) -> Value {
     // retry evidence and order of observed wire attempts.
     json!({"seed":s.seed,"pages":o.pages,"attempts":o.attempts.iter().map(|a|json!([a.delivery,a.status,a.duplicate,a.logical_ms])).collect::<Vec<_>>(),"jobs":jobs})
 }
+async fn inspect_all(sdk: &Sdk) -> Inspection {
+    let mut all = sdk.inspect().await.unwrap();
+    while let Some(after) = all.next_after.take() {
+        let next = sdk
+            .inspect_ops(ops::InspectionQuery {
+                after: Some(&after),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        all.jobs.extend(next.jobs);
+        all.next_after = next.next_after;
+        for (state, count) in next.states_on_page {
+            *all.states_on_page.entry(state).or_default() += count;
+        }
+    }
+    all
+}
 fn artifact(name: &str, value: &Value) {
     if let Some(dir) = std::env::var_os("DISPOSITOR_SIM_ARTIFACTS") {
         let dir = std::path::PathBuf::from(dir);
@@ -386,6 +463,7 @@ async fn virtual_run(
     clock: Arc<impl LabClock>,
 ) -> Value {
     *f.observed.lock().unwrap() = Observed::default();
+    *f.journal.lock().unwrap() = tempfile::NamedTempFile::new().unwrap();
     f.logical_ms.store(0, Ordering::SeqCst);
     assert_eq!(clock.elapsed_ms(), 0);
     let rt = SqliteRuntime::with_dependencies(
@@ -396,11 +474,12 @@ async fn virtual_run(
     let sdk = Sdk::from_runtime(rt, options()).unwrap();
     admit(&sdk, &s, base).await;
     let mut steps = Vec::new();
-    for _ in 0..100 {
+    for _ in
+        0..(s.expected.len() + s.pages.iter().map(Vec::len).sum::<usize>() + s.pages.len() + 100)
+    {
         let processed = sdk.process_once("lab-worker").await.unwrap();
-        let i = sdk.inspect().await.unwrap();
-        steps.push(json!([clock.elapsed_ms(), i.states_on_page]));
-        if i.jobs.iter().all(|j| j.state == "Succeeded") {
+        steps.push(json!([clock.elapsed_ms(), processed]));
+        if processed.is_none() && sdk.engine.pending_intake().unwrap() == 0 {
             break;
         }
         if processed.is_none() {
@@ -408,7 +487,7 @@ async fn virtual_run(
             f.logical_ms.store(clock.elapsed_ms(), Ordering::SeqCst);
         }
     }
-    let i = sdk.inspect().await.unwrap();
+    let i = inspect_all(&sdk).await;
     let o = f.observed.lock().unwrap();
     artifact(
         name,
@@ -444,33 +523,58 @@ fn worker_process() {
         .build()
         .unwrap()
         .block_on(async {
-            let sdk = Sdk::open(&path, options()).unwrap();
+            let sdk = Sdk::open(
+                &path,
+                Options {
+                    concurrency: if crash { 1 } else { 2 },
+                    ..options()
+                },
+            )
+            .unwrap();
             register(&sdk);
-            let ready = std::path::PathBuf::from(format!("{path}.ready"));
-            let go = std::path::PathBuf::from(format!("{path}.go"));
+            let ready = std::path::PathBuf::from(format!(
+                "{path}.{}.ready",
+                std::env::var("DISPOSITOR_LAB_CHILD_PHASE").unwrap()
+            ));
+            let go = ready.with_extension("go");
             std::fs::write(&ready, std::process::id().to_string()).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(240);
             while !go.exists() {
                 assert!(Instant::now() < deadline, "parent release deadline");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            loop {
-                sdk.process_once("lab-process").await.unwrap();
-                let i = sdk.inspect().await.unwrap();
-                if crash
-                    && i.jobs
-                        .iter()
-                        .any(|j| j.kind.as_deref() == Some("delivery") && j.failures > 0)
-                {
-                    // No SDK/SQLite destructor cleanup; parent checks exact exit.
-                    std::process::exit(86);
+            let lane = |index| {
+                let sdk = sdk.clone();
+                async move {
+                    let worker = format!("lab-process-{}-{index}", std::process::id());
+                    loop {
+                        let processed = sdk.process_once(&worker).await.unwrap();
+                        if let Some(id) = processed {
+                            let job = sdk.engine.rt.job_store.get(&id).await.unwrap().unwrap();
+                            if crash
+                                && job.attempts > 0
+                                && job.state == stasis::domain::runtime::job::JobState::Enqueued
+                            {
+                                std::process::exit(86);
+                            }
+                            assert_ne!(
+                                job.state,
+                                stasis::domain::runtime::job::JobState::DeadLetter
+                            );
+                        } else {
+                            if !crash && sdk.engine.pending_intake().unwrap() == 0 {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        assert!(Instant::now() < deadline, "worker deadline");
+                    }
                 }
-                assert!(!i.jobs.iter().any(|j| j.state == "DeadLetter"), "{i:?}");
-                if !crash && i.jobs.iter().all(|j| j.state == "Succeeded") {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "worker deadline: {i:?}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            if crash {
+                lane(0).await;
+            } else {
+                tokio::join!(lane(0), lane(1));
             }
         });
 }
@@ -484,8 +588,8 @@ async fn child(path: &str, phase: &str, event: impl Fn(&str)) -> std::process::E
             let _ = self.0.wait();
         }
     }
-    let ready = std::path::PathBuf::from(format!("{path}.ready"));
-    let go = std::path::PathBuf::from(format!("{path}.go"));
+    let ready = std::path::PathBuf::from(format!("{path}.{phase}.ready"));
+    let go = std::path::PathBuf::from(format!("{path}.{phase}.go"));
     for p in [&ready, &go] {
         if p.exists() {
             std::fs::remove_file(p).unwrap();
@@ -499,7 +603,7 @@ async fn child(path: &str, phase: &str, event: impl Fn(&str)) -> std::process::E
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + Duration::from_secs(250);
     let mut released = false;
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -527,6 +631,7 @@ async fn real_process_restart() {
 #[cfg(target_os = "linux")]
 async fn process_run(s: Scenario, name: &str) -> Value {
     s.validate();
+    artifact(&format!("{name}.scenario.json"), &json!(s));
     let (f, base, task) = fixture(s.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lab.sqlite");
@@ -545,7 +650,7 @@ async fn process_run(s: Scenario, name: &str) -> Value {
     assert_eq!(child(path, "crash", &event).await.code(), Some(86));
     event("crashed-after-retryable-settlement");
     let sdk = Sdk::open(path, options()).unwrap();
-    let before = sdk.inspect().await.unwrap();
+    let before = inspect_all(&sdk).await;
     assert!(
         before
             .jobs
@@ -559,15 +664,25 @@ async fn process_run(s: Scenario, name: &str) -> Value {
     tokio::time::sleep(recover_at.saturating_sub(f.start.elapsed())).await;
     f.logical_ms.store(s.fault.recover_at_ms, Ordering::SeqCst);
     event("heal-and-restart");
+    // Rebuild recipient idempotency index from the durable journal before recovery.
+    let persisted = read_journal(&f);
+    {
+        let mut observed = f.observed.lock().unwrap();
+        assert_eq!(observed.effects, persisted);
+        observed.effects = persisted;
+    }
     assert!(child(path, "recover", &event).await.success());
     event("worker-drained");
     let sdk = Sdk::open(path, options()).unwrap();
-    let i = sdk.inspect().await.unwrap();
+    let i = inspect_all(&sdk).await;
     let o = f.observed.lock().unwrap();
     artifact(
         name,
-        &json!({"scenario":s,"inspection":i,"before_crash":before,"attempts":o.attempts,"timeline":o.timeline}),
+        &json!({"scenario":s,"inspection":i,"before_crash":before,"attempts":o.attempts,"timeline":o.timeline,"elapsed_ms":f.start.elapsed().as_millis(),"db_bytes":std::fs::metadata(&db).unwrap().len()}),
     );
+    let persisted = read_journal(&f);
+    assert_eq!(persisted, o.effects);
+    artifact(&format!("{name}.recipient.json"), &json!(persisted));
     let projection = reconcile(&s, &o, &i);
     task.abort();
     artifact(&format!("{name}.projection.json"), &projection);
@@ -582,4 +697,56 @@ fn unsupported_scenario_fields_and_faults_rejected() {
     s["fault"]["kind"] = json!("applied_then_503");
     s["fault"]["ignored"] = json!(true);
     assert!(serde_json::from_value::<Scenario>(s).is_err());
+}
+
+#[tokio::test]
+async fn oracle_rejects_corruption() {
+    let s: Scenario = serde_json::from_str(include_str!("scenario.json")).unwrap();
+    let (f, base, task) = fixture(s.clone()).await;
+    let clock = Arc::new(VirtualClock::default());
+    let sdk = Sdk::from_runtime(
+        SqliteRuntime::with_dependencies(
+            SqliteRuntime::open_memory().unwrap().job_store.session(),
+            clock.clone(),
+            Arc::new(AtomicIdGenerator::new(s.seed)),
+        ),
+        options(),
+    )
+    .unwrap();
+    admit(&sdk, &s, &base).await;
+    for _ in 0..100 {
+        if sdk.process_once("oracle").await.unwrap().is_none() {
+            if sdk.engine.pending_intake().unwrap() == 0 {
+                break;
+            }
+            clock.advance_ms(s.fault.recover_at_ms);
+            f.logical_ms.store(clock.elapsed_ms(), Ordering::SeqCst);
+        }
+    }
+    let mut i = inspect_all(&sdk).await;
+    let o = f.observed.lock().unwrap().clone();
+    reconcile(&s, &o, &i);
+    for corruption in 0..4 {
+        let mut bad = o.clone();
+        let key = bad.effects.keys().next().unwrap().clone();
+        match corruption {
+            0 => {
+                bad.effects.remove(&key);
+            }
+            1 => {
+                bad.effects.get_mut(&key).unwrap().cents += 1;
+            }
+            2 => {
+                bad.effects
+                    .insert("unexpected".into(), bad.effects[&key].clone());
+            }
+            _ => {
+                bad.attempts.push(bad.attempts[0].clone());
+            }
+        }
+        assert!(std::panic::catch_unwind(|| reconcile(&s, &bad, &i)).is_err());
+    }
+    i.jobs[0].state = "Enqueued".into();
+    assert!(std::panic::catch_unwind(|| reconcile(&s, &o, &i)).is_err());
+    task.abort();
 }
