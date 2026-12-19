@@ -143,7 +143,16 @@ impl DeterministicRunner {
                         break;
                     }
                     exec.advance(60);
-                    exec.drive().unwrap();
+                    if let Err(e) = exec.drive() {
+                        artifact(
+                            "failed-scheduler.json",
+                            &json!({"phase":"lease-drain","step":n,"choices":exec.choices(),"trace":exec.trace()}),
+                        );
+                        panic!(
+                            "scheduler lease drain failed: {}",
+                            e.lines().next().unwrap_or("unknown")
+                        );
+                    }
                 }
                 assert_eq!(exec.pending_tasks(), 0);
                 let o = f.observed.lock().unwrap();
