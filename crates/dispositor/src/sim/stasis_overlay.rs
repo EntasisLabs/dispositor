@@ -60,12 +60,15 @@ fn simulated_http(f: &Fixture, req: reqwest::Request) -> reqwest::Response {
 struct DeterministicRunner;
 impl DeterministicRunner {
     fn run(s: &Scenario, tape: Option<Vec<u64>>) -> Value {
+        Self::run_schedule(s, s.seed, Mode::Uniform, tape)
+    }
+    fn run_schedule(s: &Scenario, schedule_seed: u64, mode: Mode, tape: Option<Vec<u64>>) -> Value {
         s.validate();
         s.require_virtual_supported();
         let clock = SimClock::starting_at(DateTime::from_timestamp_millis(EPOCH_MS).unwrap());
         let exec = match tape.as_ref() {
-            Some(t) => Exec::replay(s.seed, Mode::Uniform, clock.clone(), t.clone()),
-            None => Exec::new(s.seed, Mode::Uniform, clock.clone()),
+            Some(t) => Exec::replay(schedule_seed, mode, clock.clone(), t.clone()),
+            None => Exec::new(schedule_seed, mode, clock.clone()),
         };
         let f = new_fixture(s.clone());
         let started = Instant::now();
@@ -154,7 +157,7 @@ impl DeterministicRunner {
                     assert_eq!(choices, tape, "inexact replay tape");
                 }
                 let trace = exec.trace();
-                return json!({"scenario":s,"choices":choices,"trace":trace,"sha256":trace_hash(&trace),"projection":projection,"steps":steps,"inspection":i,"attempts":o.attempts,"elapsed_ms":started.elapsed().as_millis()});
+                return json!({"scenario":s,"schedule_seed":schedule_seed,"mode":format!("{mode:?}"),"choices":choices,"trace":trace,"sha256":trace_hash(&trace),"projection":projection,"steps":steps,"inspection":i,"attempts":o.attempts,"elapsed_ms":started.elapsed().as_millis()});
             }
             if processed.is_none() {
                 exec.advance(s.fault.recover_at_ms / 1000);
@@ -229,4 +232,32 @@ fn generated_scenario_both_runners() {
     assert_eq!(a["projection"]["pages"], p["pages"]);
     artifact("generated-resolved-scenario.json", &a["scenario"]);
     artifact("generated-tape.json", &a["choices"]);
+}
+
+#[test]
+fn bounded_cooperative_schedule_exploration() {
+    let s = generation::generate(83, 7, 3, 2);
+    let mut hashes = BTreeSet::new();
+    let mut reference = None;
+    for (index, mode) in [Mode::Uniform, Mode::Pct, Mode::Switch]
+        .into_iter()
+        .enumerate()
+    {
+        for seed in [81, 82, 83] {
+            let a = DeterministicRunner::run_schedule(&s, seed, mode, None);
+            let b = DeterministicRunner::run_schedule(
+                &s,
+                seed,
+                mode,
+                Some(serde_json::from_value(a["choices"].clone()).unwrap()),
+            );
+            assert_eq!(a["trace"], b["trace"]);
+            assert_eq!(a["projection"], b["projection"]);
+            let jobs = a["projection"]["jobs"].clone();
+            assert_eq!(reference.get_or_insert(jobs.clone()), &jobs);
+            hashes.insert(a["sha256"].as_str().unwrap().to_string());
+            artifact(&format!("explore-{index}-{seed}.json"), &a);
+        }
+    }
+    assert!(hashes.len() > 1);
 }

@@ -819,3 +819,14 @@ async fn real_process_acceptance_gap() {
     assert!(std::panic::catch_unwind(|| s.require_virtual_supported()).is_err());
     process_run(s, "acceptance-gap.json").await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn concurrent_isolated_process_campaigns() {
+    let a = generation::generate(80, 13, 5, 2);
+    let b = generation::generate(81, 13, 5, 2);
+    tokio::join!(
+        process_run(a, "concurrent-a.json"),
+        process_run(b, "concurrent-b.json")
+    );
+}
