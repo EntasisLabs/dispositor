@@ -34,18 +34,28 @@ struct Scenario {
     expected: Vec<Delivery>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Record {
     id: String,
     amount: i64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Fault {
+    kind: FaultKind,
     destination: String,
     record: String,
     active_at_ms: i64,
     recover_at_ms: i64,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FaultKind {
+    #[serde(rename = "applied_then_503")]
+    AppliedThen503,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
 struct Delivery {
     destination: String,
     id: String,
@@ -57,6 +67,11 @@ impl Scenario {
             .map(|p| std::fs::read_to_string(p).unwrap())
             .unwrap_or_else(|| include_str!("scenario.json").into());
         let s: Self = serde_json::from_str(&text).unwrap();
+        s.validate();
+        s
+    }
+    fn validate(&self) {
+        let s = self;
         assert_eq!(s.version, 1);
         assert_eq!(s.pages.len(), 2);
         assert!(s.pages.iter().all(|p| !p.is_empty() && p.len() <= 2));
@@ -71,7 +86,20 @@ impl Scenario {
             s.expected.iter().collect::<BTreeSet<_>>().len(),
             s.expected.len()
         );
-        s
+        let records = s.pages.iter().flatten().collect::<Vec<_>>();
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records.iter().map(|r| &r.id).collect::<BTreeSet<_>>().len(),
+            records.len()
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| !r.id.is_empty() && r.amount.checked_mul(100).is_some())
+        );
+        assert!(records.iter().any(|r| r.id == s.fault.record));
+        assert!(matches!(s.fault.destination.as_str(), "a" | "b"));
+        assert_eq!(s.expected.len(), 6);
     }
     fn plan(&self, base: &str) -> String {
         json!({"version":1,"tenant":"lab","integration":"fanout","webhook":true,"transform":{"entrypoint":"cents","artifact_digest":"lab-v1"},"poll":{"url":format!("{base}/poll"),"schedule":"0 * * * * * *","max_pages":2,"max_records_per_page":2},"destinations":[{"id":"a","url":format!("{base}/a")},{"id":"b","url":format!("{base}/b")}]}).to_string()
@@ -147,15 +175,16 @@ async fn page(
     State(f): State<Arc<Fixture>>,
     Query(q): Query<BTreeMap<String, String>>,
 ) -> Json<Value> {
-    let (index, label) = match q.get("cursor").map(String::as_str) {
+    Json(page_value(&f, q.get("cursor").map(String::as_str)))
+}
+fn page_value(f: &Fixture, cursor: Option<&str>) -> Value {
+    let (index, label) = match cursor {
         None => (0, "first"),
         Some("second") => (1, "second"),
         other => panic!("unexpected cursor {other:?}"),
     };
     f.observed.lock().unwrap().pages.push(label.into());
-    Json(
-        json!({"records":f.scenario.pages[index].iter().map(|r|json!({"id":r.id,"payload":{"amount":r.amount}})).collect::<Vec<_>>(),"next_cursor":if index==0{Some("second")}else{None}}),
-    )
+    json!({"records":f.scenario.pages[index].iter().map(|r|json!({"id":r.id,"payload":{"amount":r.amount}})).collect::<Vec<_>>(),"next_cursor":if index==0{Some("second")}else{None}})
 }
 async fn sink(
     State(f): State<Arc<Fixture>>,
@@ -163,6 +192,9 @@ async fn sink(
     h: HeaderMap,
     Json(body): Json<Value>,
 ) -> StatusCode {
+    sink_value(&f, destination, &h, body)
+}
+fn sink_value(f: &Fixture, destination: String, h: &HeaderMap, body: Value) -> StatusCode {
     let key = h["Idempotency-Key"].to_str().unwrap().to_string();
     let delivery = Delivery {
         destination,
@@ -186,7 +218,6 @@ async fn sink(
         && delivery.id == fault.record
         && ms >= fault.active_at_ms
         && ms < fault.recover_at_ms
-        && !duplicate
     {
         503
     } else {
@@ -203,13 +234,16 @@ async fn sink(
         .push(json!({"event":"sink","elapsed_ms":f.start.elapsed().as_millis(),"status":status}));
     StatusCode::from_u16(status).unwrap()
 }
-async fn fixture(s: Scenario) -> (Arc<Fixture>, String, tokio::task::JoinHandle<()>) {
-    let f = Arc::new(Fixture {
+fn new_fixture(s: Scenario) -> Arc<Fixture> {
+    Arc::new(Fixture {
         scenario: s,
         logical_ms: AtomicI64::new(0),
         observed: Mutex::default(),
         start: Instant::now(),
-    });
+    })
+}
+async fn fixture(s: Scenario) -> (Arc<Fixture>, String, tokio::task::JoinHandle<()>) {
+    let f = new_fixture(s);
     let app = Router::new()
         .route("/poll", get(page))
         .route("/{destination}", post(sink))
@@ -383,7 +417,7 @@ async fn virtual_run(
     json!({"trace":reconcile(&s,&o,&i),"steps":steps})
 }
 #[tokio::test]
-async fn deterministic_replay() {
+async fn serial_http_virtual_clock_smoke() {
     replay(|| Arc::new(VirtualClock::default())).await;
 }
 async fn replay<C: LabClock>(new_clock: impl Fn() -> Arc<C>) -> Value {
@@ -412,7 +446,14 @@ fn worker_process() {
         .block_on(async {
             let sdk = Sdk::open(&path, options()).unwrap();
             register(&sdk);
+            let ready = std::path::PathBuf::from(format!("{path}.ready"));
+            let go = std::path::PathBuf::from(format!("{path}.go"));
+            std::fs::write(&ready, std::process::id().to_string()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(20);
+            while !go.exists() {
+                assert!(Instant::now() < deadline, "parent release deadline");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             loop {
                 sdk.process_once("lab-process").await.unwrap();
                 let i = sdk.inspect().await.unwrap();
@@ -421,7 +462,6 @@ fn worker_process() {
                         .iter()
                         .any(|j| j.kind.as_deref() == Some("delivery") && j.failures > 0)
                 {
-                    artifact("before-crash.json", &json!(i));
                     // No SDK/SQLite destructor cleanup; parent checks exact exit.
                     std::process::exit(86);
                 }
@@ -435,13 +475,20 @@ fn worker_process() {
         });
 }
 #[cfg(target_os = "linux")]
-async fn child(path: &str, phase: &str) -> std::process::ExitStatus {
+async fn child(path: &str, phase: &str, event: impl Fn(&str)) -> std::process::ExitStatus {
     // Guard ensures cancellation/panic never leaves our disposable child running.
     struct Child(std::process::Child);
     impl Drop for Child {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
+        }
+    }
+    let ready = std::path::PathBuf::from(format!("{path}.ready"));
+    let go = std::path::PathBuf::from(format!("{path}.go"));
+    for p in [&ready, &go] {
+        if p.exists() {
+            std::fs::remove_file(p).unwrap();
         }
     }
     let mut child = Child(
@@ -453,9 +500,20 @@ async fn child(path: &str, phase: &str) -> std::process::ExitStatus {
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(25);
+    let mut released = false;
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(released, "child exited before readiness: {status}");
             return status;
+        }
+        if !released && ready.exists() {
+            let pid = std::fs::read_to_string(&ready).unwrap();
+            // A file may be visible before its write completes.
+            if pid == child.0.id().to_string() {
+                event(&format!("{phase}-ready-pid-{pid}"));
+                std::fs::write(&go, "go").unwrap();
+                released = true;
+            }
         }
         assert!(Instant::now() < deadline, "child {phase} timed out");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -464,7 +522,11 @@ async fn child(path: &str, phase: &str) -> std::process::ExitStatus {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn real_process_restart() {
-    let s = Scenario::load();
+    process_run(Scenario::load(), "real-process.json").await;
+}
+#[cfg(target_os = "linux")]
+async fn process_run(s: Scenario, name: &str) -> Value {
+    s.validate();
     let (f, base, task) = fixture(s.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lab.sqlite");
@@ -480,7 +542,7 @@ async fn real_process_restart() {
             .push(json!({"event":label,"elapsed_ms":f.start.elapsed().as_millis()}))
     };
     event("start-worker");
-    assert_eq!(child(path, "crash").await.code(), Some(86));
+    assert_eq!(child(path, "crash", &event).await.code(), Some(86));
     event("crashed-after-retryable-settlement");
     let sdk = Sdk::open(path, options()).unwrap();
     let before = sdk.inspect().await.unwrap();
@@ -497,15 +559,27 @@ async fn real_process_restart() {
     tokio::time::sleep(recover_at.saturating_sub(f.start.elapsed())).await;
     f.logical_ms.store(s.fault.recover_at_ms, Ordering::SeqCst);
     event("heal-and-restart");
-    assert!(child(path, "recover").await.success());
+    assert!(child(path, "recover", &event).await.success());
     event("worker-drained");
     let sdk = Sdk::open(path, options()).unwrap();
     let i = sdk.inspect().await.unwrap();
     let o = f.observed.lock().unwrap();
     artifact(
-        "real-process.json",
+        name,
         &json!({"scenario":s,"inspection":i,"before_crash":before,"attempts":o.attempts,"timeline":o.timeline}),
     );
-    let _ = reconcile(&s, &o, &i);
+    let projection = reconcile(&s, &o, &i);
     task.abort();
+    artifact(&format!("{name}.projection.json"), &projection);
+    projection
+}
+
+#[test]
+fn unsupported_scenario_fields_and_faults_rejected() {
+    let mut s: Value = serde_json::from_str(include_str!("scenario.json")).unwrap();
+    s["fault"]["kind"] = json!("lost_ack_sql");
+    assert!(serde_json::from_value::<Scenario>(s.clone()).is_err());
+    s["fault"]["kind"] = json!("applied_then_503");
+    s["fault"]["ignored"] = json!(true);
+    assert!(serde_json::from_value::<Scenario>(s).is_err());
 }

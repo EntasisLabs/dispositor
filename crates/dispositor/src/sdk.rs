@@ -322,6 +322,8 @@ impl Sdk {
         let concurrency = options.concurrency;
         let engine = Arc::new(Engine {
             rt: rt.clone(),
+            #[cfg(test)]
+            sim_http: Default::default(),
             transforms: RwLock::new(HashMap::new()),
             native_egress: Default::default(),
             backend,

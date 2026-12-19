@@ -1,21 +1,202 @@
-//! Included only by the explicit lab workspace overlay, where both Dispositor
-//! and stasis-sim resolve the same Stasis source identity. Never a production dep.
+//! Only compiled by the isolated lab overlay. All runtime work goes through SDK.
 use super::*;
-use stasis_sim::SimClock;
+use stasis_sim::{Exec, Mode, Rng, SimClock, split, trace_hash};
 
-impl LabClock for SimClock {
-    fn advance_ms(&self, ms: i64) {
-        assert_eq!(ms % 1000, 0);
-        self.advance(ms / 1000);
+impl Scenario {
+    fn from_seed(seed: u64) -> Self {
+        let mut s: Self = serde_json::from_str(include_str!("scenario.json")).unwrap();
+        s.seed = seed;
+        s.run = format!("lab-{seed}");
+        let mut amounts = Rng(split(seed, "amounts"));
+        let mut fault = Rng(split(seed, "fault"));
+        for r in s.pages.iter_mut().flatten() {
+            r.amount = 1 + amounts.below(99) as i64;
+        }
+        s.fault.record = format!("r{}", 1 + fault.below(3));
+        s.fault.destination = ["a", "b"][fault.below(2) as usize].into();
+        // Independent authored ledger structure; oracle computes expected cents
+        // from the input, never the transform implementation or job outputs.
+        for d in &mut s.expected {
+            let amount = s
+                .pages
+                .iter()
+                .flatten()
+                .find(|r| r.id == d.id)
+                .unwrap()
+                .amount;
+            d.cents = amount * 100;
+        }
+        s.validate();
+        s
     }
 }
 
+fn simulated_http(f: &Fixture, req: reqwest::Request) -> reqwest::Response {
+    assert_eq!(req.url().host_str(), Some("127.0.0.1"));
+    assert_eq!(req.url().port(), Some(1));
+    let (status, body) = match (req.method().as_str(), req.url().path()) {
+        ("GET", "/poll") => {
+            let q: BTreeMap<_, _> = req.url().query_pairs().into_owned().collect();
+            (
+                200,
+                page_value(f, q.get("cursor").map(String::as_str)).to_string(),
+            )
+        }
+        ("POST", dest @ ("/a" | "/b")) => {
+            assert!(req.url().query().is_none());
+            assert!(
+                req.headers()["X-Correlation-Id"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("dsp-")
+            );
+            let body = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            (
+                sink_value(f, dest[1..].into(), req.headers(), body).as_u16(),
+                String::new(),
+            )
+        }
+        other => panic!("unsupported simulated request {other:?}"),
+    };
+    axum::http::Response::builder()
+        .status(status)
+        .body(body)
+        .unwrap()
+        .into()
+}
+
+struct DeterministicRunner;
+impl DeterministicRunner {
+    fn run(s: &Scenario, tape: Option<Vec<u64>>) -> Value {
+        s.validate();
+        let clock = SimClock::starting_at(DateTime::from_timestamp_millis(EPOCH_MS).unwrap());
+        let exec = match tape.as_ref() {
+            Some(t) => Exec::replay(s.seed, Mode::Uniform, clock.clone(), t.clone()),
+            None => Exec::new(s.seed, Mode::Uniform, clock.clone()),
+        };
+        let f = new_fixture(s.clone());
+        let rt = SqliteRuntime::with_dependencies(
+            SqliteRuntime::open_memory().unwrap().job_store.session(),
+            clock.clone(),
+            Arc::new(stasis_sim::AtomicIdGenerator::new(s.seed)),
+        );
+        let sdk = Sdk::from_runtime(rt, options()).unwrap();
+        let fixture = f.clone();
+        sdk.engine
+            .sim_http
+            .set(Arc::new(move |req| simulated_http(&fixture, req)))
+            .ok()
+            .unwrap();
+        let scenario = s.clone();
+        let worker = sdk.clone();
+        exec.spawn("admit", async move {
+            admit(&worker, &scenario, "http://127.0.0.1:1").await
+        });
+        exec.drive().unwrap();
+        assert_eq!(exec.pending_tasks(), 0);
+        let result = Arc::new(Mutex::new(None));
+        let mut steps = Vec::new();
+        for n in 0..100 {
+            let output = result.clone();
+            let sdk = sdk.clone();
+            exec.spawn(format!("worker-{n}"), async move {
+                let processed = sdk.process_once("lab-worker").await.unwrap();
+                let i = sdk.inspect().await.unwrap();
+                *output.lock().unwrap() = Some((processed, i));
+            });
+            exec.drive().unwrap();
+            let (processed, i) = result
+                .lock()
+                .unwrap()
+                .take()
+                .expect("worker parked unexpectedly");
+            let now = clock.now().timestamp_millis() - EPOCH_MS;
+            steps.push(json!([now, processed, i.states_on_page]));
+            exec.log(serde_json::to_string(steps.last().unwrap()).unwrap());
+            if i.jobs.iter().all(|j| j.state == "Succeeded") {
+                // Stasis's detached lease renewers may still be sleeping after
+                // settlement; bounded drain to let them see their stop signals.
+                for _ in 0..100 {
+                    if exec.pending_tasks() == 0 {
+                        break;
+                    }
+                    exec.advance(60);
+                    exec.drive().unwrap();
+                }
+                assert_eq!(exec.pending_tasks(), 0);
+                let o = f.observed.lock().unwrap();
+                let projection = reconcile(s, &o, &i);
+                exec.log(serde_json::to_string(&projection).unwrap());
+                let choices = exec.choices();
+                if let Some(tape) = tape {
+                    assert_eq!(choices, tape, "inexact replay tape");
+                }
+                let trace = exec.trace();
+                return json!({"scenario":s,"choices":choices,"trace":trace,"sha256":trace_hash(&trace),"projection":projection,"steps":steps,"inspection":i,"attempts":o.attempts});
+            }
+            if processed.is_none() {
+                exec.advance(s.fault.recover_at_ms / 1000);
+                f.logical_ms
+                    .store(clock.now().timestamp_millis() - EPOCH_MS, Ordering::SeqCst);
+            }
+        }
+        panic!("deterministic healing bound exceeded")
+    }
+}
+
+#[test]
+fn shared_stasis_tape_replay() {
+    let s = Scenario::load();
+    let a = DeterministicRunner::run(&s, None);
+    assert!(
+        a["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_u64().unwrap() > 0),
+        "expected transport/lease interleaving"
+    );
+    let tape = std::env::var_os("DISPOSITOR_SIM_TAPE")
+        .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap())
+        .unwrap_or_else(|| serde_json::from_value(a["choices"].clone()).unwrap());
+    let b = DeterministicRunner::run(&s, Some(tape));
+    let c = DeterministicRunner::run(&s, None);
+    assert_eq!(a["trace"], c["trace"]);
+    assert_eq!(a["choices"], c["choices"]);
+    artifact("deterministic-a.json", &a);
+    artifact("deterministic-b.json", &b);
+    artifact("tape.json", &a["choices"]);
+    artifact("resolved-scenario.json", &json!(s));
+    assert_eq!(a["trace"], b["trace"]);
+    assert_eq!(a["choices"], b["choices"]);
+    assert_eq!(a["projection"], b["projection"]);
+    println!("Stasis trace hash: {}", a["sha256"]);
+}
+
 #[tokio::test]
-async fn shared_stasis_clock_replay() {
-    let trace =
-        replay(|| SimClock::starting_at(DateTime::from_timestamp_millis(EPOCH_MS).unwrap())).await;
-    let line = serde_json::to_string(&trace).unwrap();
-    let digest = stasis_sim::trace_hash(&[line]);
-    artifact("stasis-trace-hash.json", &json!({"sha256":digest}));
-    println!("Stasis normalized trace hash: {digest}");
+async fn generated_scenario_both_runners() {
+    let seed = std::env::var("DISPOSITOR_SIM_GENERATE_SEED")
+        .map(|s| s.parse::<u64>().unwrap())
+        .unwrap_or(43);
+    let s = Scenario::from_seed(seed);
+    assert_eq!(json!(s), json!(Scenario::from_seed(seed)));
+    assert_ne!(
+        json!(s.pages),
+        json!(Scenario::from_seed(seed.wrapping_add(1)).pages)
+    );
+    let a = DeterministicRunner::run(&s, None);
+    let b = DeterministicRunner::run(
+        &s,
+        Some(serde_json::from_value(a["choices"].clone()).unwrap()),
+    );
+    assert_eq!(a["trace"], b["trace"]);
+    artifact("generated-deterministic.json", &a);
+    let p = process_run(s, "generated-process.json").await;
+    // Compare the common terminal projection, excluding order/time of wire
+    // attempts (OS execution is not deterministic). Both runs already passed
+    // the independent ledger and attempt oracle.
+    assert_eq!(a["projection"]["jobs"], p["jobs"]);
+    assert_eq!(a["projection"]["pages"], p["pages"]);
+    artifact("generated-resolved-scenario.json", &a["scenario"]);
+    artifact("generated-tape.json", &a["choices"]);
 }

@@ -35,6 +35,9 @@ use tokio::sync::Semaphore;
 
 pub(crate) struct Engine {
     pub rt: SqliteRuntime,
+    #[cfg(test)]
+    pub sim_http:
+        std::sync::OnceLock<Arc<dyn Fn(reqwest::Request) -> reqwest::Response + Send + Sync>>,
     pub transforms: RwLock<HashMap<ResolvedTransform, Arc<dyn Transform>>>,
     pub backend: Option<Arc<dyn DurableTransform>>,
     pub native_egress: std::sync::OnceLock<Arc<dyn crate::NativeEgress>>,
@@ -280,6 +283,17 @@ impl Engine {
         if let Some(cursor) = cursor {
             request = request.query(&[("cursor", cursor)]);
         }
+        #[cfg(test)]
+        let response = if let Some(send) = self.sim_http.get() {
+            stasis::application::runtime::task_seam::coop_yield().await;
+            send(request.build().map_err(|_| retry("poll request failed"))?)
+        } else {
+            request
+                .send()
+                .await
+                .map_err(|_| retry("poll request failed"))?
+        };
+        #[cfg(not(test))]
         let response = request
             .send()
             .await
@@ -409,13 +423,24 @@ impl Engine {
             .await
             .map_err(|_| fatal("transform executor closed"))?;
         // Permit belongs to the blocking call even if its awaiting future is canceled.
-        let output = tokio::task::spawn_blocking(move || {
+        let invoke = move || {
             let _permit = permit;
             transform.invoke(invocation)
-        })
-        .await
-        .map_err(|_| fatal("transform panicked"))?
-        .map_err(|failure| {
+        };
+        #[cfg(test)]
+        let result = if engine.sim_http.get().is_some() {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(invoke))
+                .map_err(|_| fatal("transform panicked"))?
+        } else {
+            tokio::task::spawn_blocking(invoke)
+                .await
+                .map_err(|_| fatal("transform panicked"))?
+        };
+        #[cfg(not(test))]
+        let result = tokio::task::spawn_blocking(invoke)
+            .await
+            .map_err(|_| fatal("transform panicked"))?;
+        let output = result.map_err(|failure| {
             let message = transform_error(failure.kind);
             match failure.kind {
                 TransformFailureKind::Retryable => retry(message),
@@ -981,7 +1006,16 @@ impl Engine {
                 // No authentication challenge replay or follow-up send occurs
                 // inside this attempt. A bearer 401 makes the next Stasis
                 // attempt re-read the approved file, using the same delivery key.
-                let outcome = match client.execute(request).await {
+                #[cfg(test)]
+                let response = if let Some(send) = engine.sim_http.get() {
+                    stasis::application::runtime::task_seam::coop_yield().await;
+                    Ok(send(request))
+                } else {
+                    client.execute(request).await
+                };
+                #[cfg(not(test))]
+                let response = client.execute(request).await;
+                let outcome = match response {
                     Ok(response) if response.status().is_success() => DeliveryOutcome::Confirmed,
                     Ok(response)
                         if response.status().is_server_error()
