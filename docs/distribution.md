@@ -8,7 +8,7 @@ required; the production profile is a separate candidate build.
 ## Owner setup (once)
 
 1. In Cloudflare R2 create a dedicated bucket (example `dispositor-downloads`).
-   Attach a public custom domain (example `downloads.dispositor.io`) in bucket
+   Attach a public custom domain (example `downloads.dispositor.dev`) in bucket
    Settings, with active DNS/TLS; turn off the development `r2.dev` endpoint if
    not needed. The domain must serve the bucket root at HTTPS, no auth, rewrites
    or redirects. Keep this bucket exclusively for distribution objects.
@@ -29,7 +29,7 @@ required; the production profile is a separate candidate build.
    |---|---|---|
    | Variable | `R2_ENDPOINT` | `https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com` |
    | Variable | `R2_BUCKET` | `dispositor-downloads` |
-   | Variable | `DOWNLOAD_BASE_URL` | `https://downloads.dispositor.io` (no slash) |
+   | Variable | `DOWNLOAD_BASE_URL` | `https://downloads.dispositor.dev` (no slash) |
    | Secret | `R2_ACCESS_KEY_ID` | R2 token access key ID |
    | Secret | `R2_SECRET_ACCESS_KEY` | R2 token secret access key |
 
@@ -54,7 +54,7 @@ required; the production profile is a separate candidate build.
    browser-based download page: use the actual marketing origin(s), e.g.:
 
    ```json
-   [{"AllowedOrigins":["https://dispositor.io","https://www.dispositor.io"],"AllowedMethods":["GET","HEAD"],"AllowedHeaders":["Range"],"ExposeHeaders":["ETag","Content-Length","Content-Range"],"MaxAgeSeconds":3600}]
+   [{"AllowedOrigins":["https://dispositor.dev","https://www.dispositor.dev"],"AllowedMethods":["GET","HEAD"],"AllowedHeaders":["Range"],"ExposeHeaders":["ETag","Content-Length","Content-Range"],"MaxAgeSeconds":3600}]
    ```
 
    CORS is not authentication. After configuration changes purge affected cached
@@ -139,7 +139,7 @@ static executables or reproducible builds. No developer toolchain at runtime.
 Example Linux x64 (select the matching archive on other platforms):
 
 ```sh
-base=https://downloads.dispositor.io/releases/v0.1.0
+base=https://downloads.dispositor.dev/releases/v0.1.0
 curl -fLO "$base/dispositor-0.1.0-linux-x86_64.tar.gz"
 curl -fLO "$base/SHA256SUMS"
 grep '  dispositor-0.1.0-linux-x86_64.tar.gz$' SHA256SUMS > archive.sha256 && shasum -a 256 -c archive.sha256
@@ -166,8 +166,8 @@ and the digest from `latest.json` for immutable operation:
 ```sh
 docker run --rm ghcr.io/entasislabs/dispositor:0.1.0 demo orders
 # jq reads the public stable pointer; use the digest printed there.
-export DISPOSITOR_IMAGE=$(curl -fsS https://downloads.dispositor.io/latest.json | jq -er .docker.digest)
-curl -fL https://downloads.dispositor.io/releases/v0.1.0/compose.yaml -o compose.yaml
+export DISPOSITOR_IMAGE=$(curl -fsS https://downloads.dispositor.dev/latest.json | jq -er .docker.digest)
+curl -fL https://downloads.dispositor.dev/releases/v0.1.0/compose.yaml -o compose.yaml
 docker compose run --rm orders
 # JSON prints retained_directory, e.g. /data/dispositor-orders-XXXXXX
 # Copy that exact directory from output:
@@ -209,7 +209,7 @@ cryptographic build provenance is claimed by this first pipeline.
 
 ## Website contract (schema version 1)
 
-Fetch `https://downloads.dispositor.io/latest.json` with no cache, no credentials.
+Fetch `https://downloads.dispositor.dev/latest.json` with no cache, no credentials.
 Validate `schema_version == 1`, render `version`, `downloads[]` keyed by
 `platform` (`linux`/`macos`) and `arch` (`x86_64`/`arm64`); show `bytes` and
 `sha256`, link `url`, `checksums`, `release`, `compose`, `github_release`.
