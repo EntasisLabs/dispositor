@@ -106,7 +106,23 @@ impl DeterministicRunner {
                 };
                 *output.lock().unwrap() = Some((processed, i));
             });
-            exec.drive().unwrap();
+            if let Err(e) = exec.drive() {
+                artifact(
+                    "failed-scheduler.json",
+                    &json!({"step":n,"choices":exec.choices(),"trace":exec.trace()}),
+                );
+                panic!(
+                    "scheduler failed at step {n}: {}",
+                    e.lines().next().unwrap_or("unknown")
+                );
+            }
+            if result.lock().unwrap().is_none() {
+                artifact(
+                    "failed-scheduler.json",
+                    &json!({"step":n,"choices":exec.choices(),"trace":exec.trace()}),
+                );
+                panic!("worker parked at step {n}");
+            }
             let (processed, i) = result
                 .lock()
                 .unwrap()
@@ -179,8 +195,8 @@ fn shared_stasis_tape_replay() {
     println!("Stasis trace hash: {}", a["sha256"]);
 }
 
-#[tokio::test]
-async fn generated_scenario_both_runners() {
+#[test]
+fn generated_scenario_both_runners() {
     let seed = std::env::var("DISPOSITOR_SIM_GENERATE_SEED")
         .map(|s| s.parse::<u64>().unwrap())
         .unwrap_or(43);
@@ -200,7 +216,11 @@ async fn generated_scenario_both_runners() {
     );
     assert_eq!(a["trace"], b["trace"]);
     artifact("generated-deterministic.json", &a);
-    let p = process_run(s, "generated-process.json").await;
+    let p = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(process_run(s, "generated-process.json"));
     // Compare the common terminal projection, excluding order/time of wire
     // attempts (OS execution is not deterministic). Both runs already passed
     // the independent ledger and attempt oracle.
