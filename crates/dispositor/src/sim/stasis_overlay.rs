@@ -66,9 +66,17 @@ impl DeterministicRunner {
         s.validate();
         s.require_virtual_supported();
         let clock = SimClock::starting_at(DateTime::from_timestamp_millis(EPOCH_MS).unwrap());
+        let budget = std::env::var("DISPOSITOR_SIM_POLL_BUDGET")
+            .map(|s| {
+                s.parse::<std::num::NonZeroU64>()
+                    .expect("finite nonzero poll budget")
+            })
+            .unwrap_or(stasis_sim::DEFAULT_POLL_BUDGET);
         let exec = match tape.as_ref() {
-            Some(t) => Exec::replay(schedule_seed, mode, clock.clone(), t.clone()),
-            None => Exec::new(schedule_seed, mode, clock.clone()),
+            Some(t) => {
+                Exec::replay_with_budget(schedule_seed, mode, clock.clone(), t.clone(), budget)
+            }
+            None => Exec::with_budget(schedule_seed, mode, clock.clone(), budget),
         };
         let f = new_fixture(s.clone());
         let started = Instant::now();
@@ -155,6 +163,9 @@ impl DeterministicRunner {
                     }
                 }
                 assert_eq!(exec.pending_tasks(), 0);
+                let stats = exec.stats();
+                assert_eq!(stats.timers, 0);
+                println!("scheduler stats: {stats:?}; budget={budget}");
                 let o = f.observed.lock().unwrap();
                 artifact("deterministic-last-inspection.json", &json!(i));
                 assert_eq!(read_journal(&f), o.effects);
@@ -269,4 +280,27 @@ fn bounded_cooperative_schedule_exploration() {
         }
     }
     assert!(hashes.len() > 1);
+}
+
+// One exact serialized case per process; independent replay does not retain
+// multiple scale-sized inspections in memory or generate a new scenario.
+#[test]
+fn exact_retained_campaign() {
+    if std::env::var_os("DISPOSITOR_SIM_RETAINED_PROJECTION").is_none() {
+        return;
+    }
+    assert!(std::env::var_os("DISPOSITOR_SIM_SCENARIO").is_some());
+    let s = Scenario::load();
+    let tape = std::env::var_os("DISPOSITOR_SIM_TAPE")
+        .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap());
+    let a = DeterministicRunner::run(&s, tape);
+    let p: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("DISPOSITOR_SIM_RETAINED_PROJECTION").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(a["projection"]["jobs"], p["jobs"]);
+    assert_eq!(a["projection"]["pages"], p["pages"]);
+    artifact("exact-deterministic.json", &a);
+    artifact("tape.json", &a["choices"]);
+    println!("Stasis trace hash: {}", a["sha256"]);
 }
