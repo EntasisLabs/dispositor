@@ -446,22 +446,7 @@ fn reconcile(s: &Scenario, o: &Observed, i: &Inspection) -> Value {
     json!({"seed":s.seed,"pages":o.pages,"attempts":o.attempts.iter().map(|a|json!([a.delivery,a.status,a.duplicate,a.logical_ms])).collect::<Vec<_>>(),"jobs":jobs})
 }
 async fn inspect_all(sdk: &Sdk) -> Inspection {
-    let mut all = sdk.inspect().await.unwrap();
-    while let Some(after) = all.next_after.take() {
-        let next = sdk
-            .inspect_ops(ops::InspectionQuery {
-                after: Some(&after),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        all.jobs.extend(next.jobs);
-        all.next_after = next.next_after;
-        for (state, count) in next.states_on_page {
-            *all.states_on_page.entry(state).or_default() += count;
-        }
-    }
-    all
+    sdk.inspect_lab_full().await.unwrap()
 }
 fn artifact(name: &str, value: &Value) {
     if let Some(dir) = std::env::var_os("DISPOSITOR_SIM_ARTIFACTS") {

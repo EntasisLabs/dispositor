@@ -286,7 +286,7 @@ impl Sdk {
         {
             return Err(error("invalid inspection query"));
         }
-        self.inspect_ops_inner(query, None)
+        self.inspect_ops_inner(query, None, false)
             .await
             .map_err(|_| error("inspection unavailable"))
     }
@@ -306,15 +306,23 @@ impl Sdk {
         {
             return Err(error("invalid inspection query"));
         }
-        self.inspect_ops_inner(query, Some((tenant, integration)))
+        self.inspect_ops_inner(query, Some((tenant, integration)), false)
             .await
             .map_err(|_| error("inspection unavailable"))
+    }
+
+    // Only for a quiescent isolated lab ledger; public inspection stays bounded.
+    #[cfg(test)]
+    pub(crate) async fn inspect_lab_full(&self) -> Result<Inspection> {
+        self.inspect_ops_inner(InspectionQuery::default(), None, true)
+            .await
     }
 
     async fn inspect_ops_inner(
         &self,
         query: InspectionQuery<'_>,
         scope: Option<(&str, &str)>,
+        lab_full: bool,
     ) -> Result<Inspection> {
         let active: Vec<(String, String, String)> = if let Some((t, i)) = scope {
             self.engine.rt.job_store.session().query_map("SELECT tenant,integration,revision FROM dispositor_active WHERE tenant=?1 AND integration=?2", (t,i), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -361,7 +369,7 @@ impl Sdk {
                         }
                     }
                     rows.insert(row.id.clone(), row);
-                    if rows.len() > query.limit {
+                    if !lab_full && rows.len() > query.limit {
                         rows.pop_last();
                         more = true;
                     }
