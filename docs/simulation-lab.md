@@ -112,3 +112,46 @@ elapsed timeline), `generated-deterministic.json`, `generated-process.json`,
 and the older serial smoke artifacts `virtual-{a,b}.json`, `normalized.json`.
 Preserve raw inspection alongside normalized projection. No host clock changes,
 Docker, daemon configuration, external services or deployments are involved.
+
+## Expansion lab (terra, December 2026)
+
+Fake-rs 4.4.0 is a dev dependency; seeded `StdRng` generates synthetic invoice
+amounts, company, contact and city. A separate seed stream chooses the fault.
+Generation is repeatable with the locked dependencies. Configure
+`DISPOSITOR_SIM_GENERATE_SEED`, `DISPOSITOR_SIM_RECORDS`,
+`DISPOSITOR_SIM_PAGE_SIZE` (1–100), `DISPOSITOR_SIM_FANOUT` (1–8).
+The generated scenario is retained before execution. For example, in the
+pinned overlay:
+
+```sh
+DISPOSITOR_SIM_GENERATE_SEED=44 DISPOSITOR_SIM_RECORDS=37 \
+DISPOSITOR_SIM_PAGE_SIZE=10 DISPOSITOR_SIM_FANOUT=3 \
+DISPOSITOR_SIM_ARTIFACTS=/path/to/new/evidence \
+cargo test --locked -j2 -p dispositor --lib \
+  sim::stasis_overlay::generated_scenario_both_runners -- --nocapture
+```
+
+The recipient syncs each new effect to an append-only journal before responding,
+then reconstructs its idempotency index before worker recovery. This is
+at-least-once delivery, not exactly-once. `applied_then_crash` withholds the
+HTTP response after sync and SIGKILLs the child; inspect the Running job before
+restart, then wait for actual lease expiry. Virtual mode rejects this event.
+Other unsupported events (SQL lost acknowledgment, partitions, clock jumps)
+remain rejected. The real runner supports two concurrent claim lanes within
+one owner and concurrent independent process ledgers. The SDK intentionally
+rejects multiple process owners of the same ledger; do not bypass that guard.
+The cooperative runner is serial-claim, with lease/transport interleavings;
+`bounded_cooperative_schedule_exploration` exercises Uniform, Pct and Switch
+with three scheduler seeds each and exact replay.
+
+The 10k campaign uses seed 10000, 100 pages and two destinations. The initial
+virtual attempt hit the pinned Stasis Exec cumulative 100,000-poll limit
+while draining detached lease renewers. This is a real scale blocker, not an
+oracle exemption. A separate Stasis continuation should provide an explicit
+bounded total poll budget and reclaim completed task slots without changing
+stable runnable ordering or replay semantics; test >100k polls and timer
+cleanup. Do not change the pinned branch. The public operator inspection
+remains bounded; the isolated lab uses a test-only full quiescent snapshot
+with identical projection and attempt history, avoiding repeated full scans.
+Keep the same executable on disk for the entire process campaign: rebuilding
+into its target directory during a run can invalidate a later child launch.

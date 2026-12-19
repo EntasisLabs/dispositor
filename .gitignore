@@ -2,3 +2,5 @@
 **/target/
 /.scratch/
 .DS_Store
+
+/target-final/
