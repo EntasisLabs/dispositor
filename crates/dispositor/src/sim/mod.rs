@@ -64,6 +64,7 @@ struct Fault {
 enum FaultKind {
     #[serde(rename = "applied_then_503")]
     AppliedThen503,
+    AppliedThenCrash,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +83,15 @@ fn default_destinations() -> Vec<String> {
     vec!["a".into(), "b".into()]
 }
 impl Scenario {
+    fn crash_gap(&self) -> bool {
+        matches!(self.fault.kind, FaultKind::AppliedThenCrash)
+    }
+    fn require_virtual_supported(&self) {
+        assert!(
+            !self.crash_gap(),
+            "applied_then_crash requires a real OS process"
+        );
+    }
     fn load() -> Self {
         let text = std::env::var_os("DISPOSITOR_SIM_SCENARIO")
             .map(|p| std::fs::read_to_string(p).unwrap())
@@ -222,7 +232,12 @@ async fn sink(
     h: HeaderMap,
     Json(body): Json<Value>,
 ) -> StatusCode {
-    sink_value(&f, destination, &h, body)
+    let status = sink_value(&f, destination, &h, body);
+    if status == StatusCode::ACCEPTED && f.scenario.crash_gap() {
+        // The recipient journal is synced; do not send a response before the parent kills the child.
+        std::future::pending::<()>().await;
+    }
+    status
 }
 fn sink_value(f: &Fixture, destination: String, h: &HeaderMap, body: Value) -> StatusCode {
     let key = h["Idempotency-Key"].to_str().unwrap().to_string();
@@ -258,19 +273,19 @@ fn sink_value(f: &Fixture, destination: String, h: &HeaderMap, body: Value) -> S
         && ms >= fault.active_at_ms
         && ms < fault.recover_at_ms
     {
-        503
+        if f.scenario.crash_gap() { 202 } else { 503 }
     } else {
         204
     };
     o.attempts.push(Attempt {
         delivery,
         key,
-        status,
+        status: if status == 202 { 0 } else { status },
         duplicate,
         logical_ms: ms,
     });
     o.timeline
-        .push(json!({"event":"sink","elapsed_ms":f.start.elapsed().as_millis(),"status":status}));
+        .push(json!({"event":"sink","elapsed_ms":f.start.elapsed().as_millis(),"status":if status == 202 {0} else {status}}));
     StatusCode::from_u16(status).unwrap()
 }
 fn read_journal(f: &Fixture) -> BTreeMap<String, Delivery> {
@@ -399,7 +414,7 @@ fn reconcile(s: &Scenario, o: &Observed, i: &Inspection) -> Value {
     let failed = o
         .attempts
         .iter()
-        .filter(|a| a.status == 503)
+        .filter(|a| a.status == if s.crash_gap() { 0 } else { 503 })
         .collect::<Vec<_>>();
     assert_eq!(failed.len(), 1);
     let retries = o
@@ -462,6 +477,7 @@ async fn virtual_run(
     name: &str,
     clock: Arc<impl LabClock>,
 ) -> Value {
+    s.require_virtual_supported();
     *f.observed.lock().unwrap() = Observed::default();
     *f.journal.lock().unwrap() = tempfile::NamedTempFile::new().unwrap();
     f.logical_ms.store(0, Ordering::SeqCst);
@@ -517,7 +533,8 @@ fn worker_process() {
     let Ok(path) = std::env::var("DISPOSITOR_LAB_CHILD_DB") else {
         return;
     };
-    let crash = std::env::var("DISPOSITOR_LAB_CHILD_PHASE").unwrap() == "crash";
+    let phase = std::env::var("DISPOSITOR_LAB_CHILD_PHASE").unwrap();
+    let crash = phase == "crash" || phase == "gap";
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -579,7 +596,12 @@ fn worker_process() {
         });
 }
 #[cfg(target_os = "linux")]
-async fn child(path: &str, phase: &str, event: impl Fn(&str)) -> std::process::ExitStatus {
+async fn child(
+    path: &str,
+    phase: &str,
+    event: impl Fn(&str),
+    fixture: &Fixture,
+) -> std::process::ExitStatus {
     // Guard ensures cancellation/panic never leaves our disposable child running.
     struct Child(std::process::Child);
     impl Drop for Child {
@@ -619,6 +641,20 @@ async fn child(path: &str, phase: &str, event: impl Fn(&str)) -> std::process::E
                 released = true;
             }
         }
+        if released
+            && phase == "gap"
+            && fixture
+                .observed
+                .lock()
+                .unwrap()
+                .attempts
+                .iter()
+                .any(|a| a.status == 0)
+        {
+            event("recipient-accepted-response-withheld");
+            child.0.kill().unwrap();
+            return child.0.wait().unwrap();
+        }
         assert!(Instant::now() < deadline, "child {phase} timed out");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -647,16 +683,40 @@ async fn process_run(s: Scenario, name: &str) -> Value {
             .push(json!({"event":label,"elapsed_ms":f.start.elapsed().as_millis()}))
     };
     event("start-worker");
-    assert_eq!(child(path, "crash", &event).await.code(), Some(86));
-    event("crashed-after-retryable-settlement");
+    if s.crash_gap() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child(path, "gap", &event, &f).await.signal(), Some(9));
+        event("killed-before-response");
+    } else {
+        assert_eq!(child(path, "crash", &event, &f).await.code(), Some(86));
+        event("crashed-after-retryable-settlement");
+    }
     let sdk = Sdk::open(path, options()).unwrap();
     let before = inspect_all(&sdk).await;
-    assert!(
-        before
-            .jobs
+    if s.crash_gap() {
+        let key = f
+            .observed
+            .lock()
+            .unwrap()
+            .attempts
             .iter()
-            .any(|j| j.failures == 1 && j.state == "Enqueued")
-    );
+            .find(|a| a.status == 0)
+            .unwrap()
+            .key
+            .clone();
+        let job = before.jobs.iter().find(|j| j.id == key).unwrap();
+        assert_eq!(job.state, "Running");
+        assert_eq!(job.completed_attempts, 0);
+        assert_eq!(job.failures, 0);
+    } else {
+        assert!(
+            before
+                .jobs
+                .iter()
+                .any(|j| j.failures == 1 && j.state == "Enqueued")
+        );
+    }
+    artifact(&format!("{name}.crash-checkpoint.json"), &json!(before));
     drop(sdk);
     // Translate virtual recovery boundary to an elapsed-time barrier. The
     // worker may take longer on a loaded machine, but it cannot heal early.
@@ -671,7 +731,7 @@ async fn process_run(s: Scenario, name: &str) -> Value {
         assert_eq!(observed.effects, persisted);
         observed.effects = persisted;
     }
-    assert!(child(path, "recover", &event).await.success());
+    assert!(child(path, "recover", &event, &f).await.success());
     event("worker-drained");
     let sdk = Sdk::open(path, options()).unwrap();
     let i = inspect_all(&sdk).await;
@@ -749,4 +809,13 @@ async fn oracle_rejects_corruption() {
     i.jobs[0].state = "Enqueued".into();
     assert!(std::panic::catch_unwind(|| reconcile(&s, &o, &i)).is_err());
     task.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_process_acceptance_gap() {
+    let mut s: Scenario = serde_json::from_str(include_str!("scenario.json")).unwrap();
+    s.fault.kind = FaultKind::AppliedThenCrash;
+    assert!(std::panic::catch_unwind(|| s.require_virtual_supported()).is_err());
+    process_run(s, "acceptance-gap.json").await;
 }

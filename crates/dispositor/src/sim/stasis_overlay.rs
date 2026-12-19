@@ -61,6 +61,7 @@ struct DeterministicRunner;
 impl DeterministicRunner {
     fn run(s: &Scenario, tape: Option<Vec<u64>>) -> Value {
         s.validate();
+        s.require_virtual_supported();
         let clock = SimClock::starting_at(DateTime::from_timestamp_millis(EPOCH_MS).unwrap());
         let exec = match tape.as_ref() {
             Some(t) => Exec::replay(s.seed, Mode::Uniform, clock.clone(), t.clone()),
