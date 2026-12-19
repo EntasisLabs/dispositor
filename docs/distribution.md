@@ -5,118 +5,123 @@ PR checks publishes anything. Until the first successful publication, the URLs
 below are examples, not live downloads. The existing Linux recovery CI remains
 required; the production profile is a separate candidate build.
 
-## Owner setup (once)
+## GitHub-first setup
 
-1. In Cloudflare R2 create a dedicated bucket (example `dispositor-downloads`).
-   Attach a public custom domain (example `downloads.dispositor.dev`) in bucket
-   Settings, with active DNS/TLS; turn off the development `r2.dev` endpoint if
-   not needed. The domain must serve the bucket root at HTTPS, no auth, rewrites
-   or redirects. Keep this bucket exclusively for distribution objects.
-2. Create an R2 S3-compatible API token with **Object Read & Write** permission,
-   scoped to **only this bucket**. Do not use a global Cloudflare token. Copy the
-   access key ID and secret access key; the API endpoint is the account ID's R2
-   endpoint (not the download domain). Use a non-jurisdictional bucket/endpoint
-   for this implementation. No credentials go to the website.
-3. In GitHub `EntasisLabs/dispositor` → Settings → Environments create exactly
-   **`distribution-release`**. Set required reviewers (an independent reviewer
-   and prevent self-review if two maintainers are available), restrict deployment
-   branches to **main only**, disable administrator bypass where available. If
-   required reviewers are unavailable in your plan, do not publish until an
-   equivalent approved protection is configured. Set environment variables and
-   secrets (not repository-wide secrets):
+The public repository `EntasisLabs/dispositor` is the authoritative download
+origin. GitHub Releases stores native archives and manifests; GitHub Container
+Registry (GHCR) stores the Linux images. No Cloudflare account, DNS changes,
+R2 bucket, PAT or new secret is needed for default publication.
 
-   | Kind | Name | Example |
-   |---|---|---|
-   | Variable | `R2_ENDPOINT` | `https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com` |
-   | Variable | `R2_BUCKET` | `dispositor-downloads` |
-   | Variable | `DOWNLOAD_BASE_URL` | `https://downloads.dispositor.dev` (no slash) |
-   | Secret | `R2_ACCESS_KEY_ID` | R2 token access key ID |
-   | Secret | `R2_SECRET_ACCESS_KEY` | R2 token secret access key |
+Keep the existing **`distribution-release`** environment and its required
+reviewer protection. The workflow only runs on official `main`, with an explicit
+confirmation, and its write-capable job is guarded by that environment. Do not
+bypass or relax the approval. Keep the default Actions token read-only; the
+approved job scopes `contents: write`, `packages: write`, `actions: read` and
+uses its automatic `GITHUB_TOKEN`. Keep the repository public and ensure tag
+rules permit creating release tags but prohibit moving/deleting them. Enable
+immutable GitHub releases where available.
 
-4. In GitHub Actions settings keep the default workflow token read-only. Allow
-   the approved publish workflow's explicitly scoped `contents: write`,
-   `packages: write`, `actions: read`. GHCR uses the automatic `GITHUB_TOKEN`;
-   no PAT or Docker login secret is needed. Organization policy must allow
-   creation of the `dispositor` package and public visibility. If it already
-   exists, grant this repository Actions write/admin access and link the package
-   to the repository. For a **new** package GHCR defaults to private: the first
-   approved publish may stop after pushing verified images. In the package's
-   Settings → Change visibility → Public, explicitly make it public, then rerun
-   the same publication (same run ID, version and main SHA). It must pass an
-   anonymous registry read and blob retrieval before release promotion. Public
-   visibility changes are an owner action, not automated by the workflow.
-   Ensure tag rules permit creating the release tag with `GITHUB_TOKEN` but
-   prohibit moving/deleting release tags; enable immutable GitHub releases when
-   available. Keep repository public for anonymous release asset verification.
-5. In Cloudflare cache rules bypass cache for `/latest.json`; also avoid negative
-   caching (404s) on release paths. Respect the supplied immutable one-year cache
-   controls on `/releases/*`. Never cache a missing candidate asset. CORS for a
-   browser-based download page: use the actual marketing origin(s), e.g.:
+GHCR must allow the repository's Actions token to create/write the linked
+`dispositor` package. **GHCR defaults new packages to private**; public repo
+visibility alone does not make packages public. If the first approved run stops
+at anonymous registry verification, the release operator must make that package
+public with package-admin authority (GitHub package Settings → Change visibility
+→ Public; GitHub does not expose a supported REST visibility-update endpoint).
+Then rerun the same approved publication, not the candidate. Do not weaken the
+anonymous checks or add a customer token. Existing public packages with proper
+Actions access require no change. The workflow cannot guarantee a first-time
+visibility change itself.
 
-   ```json
-   [{"AllowedOrigins":["https://dispositor.dev","https://www.dispositor.dev"],"AllowedMethods":["GET","HEAD"],"AllowedHeaders":["Range"],"ExposeHeaders":["ETag","Content-Length","Content-Range"],"MaxAgeSeconds":3600}]
-   ```
+## Publication operator runbook
 
-   CORS is not authentication. After configuration changes purge affected cached
-   responses if necessary. Verify custom domain and marketing-origin CORS using
-   an ordinary public GET/HEAD once assets exist.
+After native review/integration, wait for exact-main Linux push CI, and start a
+new manual candidate on that same SHA. For later releases update the workspace
+version and Cargo.lock together in a reviewed PR. Only stable
+`MAJOR.MINOR.PATCH` versions are supported (initial version `0.1.0`). Do not move
+main during publication.
 
-## First release and subsequent releases
+```sh
+repo=EntasisLabs/dispositor
+sha=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
+gh run list -R "$repo" -w linux.yml -b main --commit "$sha" --event push
+# Wait for the exact-SHA Linux push run to succeed.
+gh workflow run distribution-candidate.yml -R "$repo" --ref main
+gh run list -R "$repo" -w distribution-candidate.yml -b main --commit "$sha" --event workflow_dispatch
+# Set run to the numeric ID of that exact manual candidate.
+gh run watch "$run" -R "$repo" --exit-status
+gh workflow run distribution-publish.yml -R "$repo" --ref main \
+  -f version=0.1.0 -f candidate_run="$run" -f confirm=true -f mirror_r2=false
+gh run list -R "$repo" -w distribution-publish.yml -b main --commit "$sha"
+# Review/approve the actual distribution-release job for this SHA/run via
+# GitHub's existing environment approval mechanism; do not bypass it.
+# Set publication to the numeric ID of that publication run.
+gh run watch "$publication" -R "$repo" --exit-status
+curl -fsSL https://github.com/EntasisLabs/dispositor/releases/latest/download/latest.json
+```
 
-1. Review/merge the distribution PR yourself; require successful exact-head
-   baseline and all three native candidate jobs plus contract checks. For later
-   releases update `[workspace.package].version` and `Cargo.lock` together in
-   a reviewed PR. Only stable `MAJOR.MINOR.PATCH` versions without a `v` prefix
-   are supported (initial version is `0.1.0`). Don't move main during publication.
-2. On Actions → **Distribution candidate** → Run workflow → branch `main`.
-   This is credential-free except GitHub's ordinary read-only Actions token.
-   Wait for all hosted jobs to pass and note run ID (numeric path suffix), SHA,
-   archive IDs and smoke reports. Wait for exact-main **Linux verification and
-   candidate** push CI to pass too. PR candidate artifacts cannot be promoted.
-3. Actions → **Publish distribution** → Run workflow → `main`. Enter version
-   `0.1.0`, numeric `candidate_run` from step 2, and explicitly check `confirm`.
-   Review/approve the `distribution-release` job only for that SHA/run. A separate
-   read-only preflight checks the repository, branch, workspace version, exact
-   main SHA, successful manual candidate workflow and baseline run. The guarded
-   job rechecks before writing, downloads only that run's artifacts, validates
-   GitHub artifact SHA256 and metadata, then promotes the exact same bytes; no
-   compilation or Docker build occurs in publication.
-4. Watch the job and inspect public `latest.json`, GitHub Releases, and the GHCR
-   version/digest links. If first push leaves GHCR private, follow step 4 above
-   and rerun the **same** publish workflow (not a new candidate). On success the
-   marketing site can read the stable contract without a deploy.
+The previous successful candidate `50422687918` is at `94dcf7b`; it cannot be
+promoted by an updated main workflow at a different SHA. Generate a new candidate
+after integration (all three native jobs and the contract job must pass).
+The read-only preflight validates official repo/main, exact checkout SHA and
+current main, workspace version, successful manual candidate workflow and
+exact-main successful Linux push CI. The protected job repeats these checks,
+validates candidate archive digests and metadata and promotes the exact bytes
+without rebuilding. A PR run is not eligible.
 
 ### Failure/retry contract
 
-One publication concurrency group serializes all versions, without cancelling a
-running publication. R2 `releases/vVERSION/candidate.json` reserves the exact
-candidate run, commit, download origin and file/image hashes before any registry
-or GitHub mutation. All versioned R2 objects use atomic `If-None-Match: *` on
-new writes and SHA256 readback; equal existing content is accepted, different
-content fails. GHCR architecture tags and version index are checked before
-creation and compared to the OCI manifests/digests afterward; the workflow never
-intentionally replaces a conflicting tag. GHCR has no conditional tag creation,
-so **no other writers** may push/delete those tags during publication. GitHub
-release tag must point directly at the exact commit; the draft assets are
-uploaded without clobber and verified before publication. Use tag protections,
-exclusive package/bucket writers and immutable-release settings to enforce this
-operational boundary. The mutable `latest.json` is written last, only after
-anonymous verification of the image index and both image contents, R2 assets and
-public GitHub release assets; update is CAS (If-Match) and strictly monotonic by
-semantic version, an identical retry is allowed. No mutable GHCR `latest` tag
-is provided; use the manifest digest.
+One publication concurrency group serializes all versions without cancelling an
+active publication. The exact commit tag and draft `candidate.json` asset
+reserve the run, commit and deliverable/image hashes before registry writes.
+A populated release without the matching reservation is rejected. Existing
+assets are accepted only with matching SHA256; no clobber or deletion. GHCR
+architecture tags and version index are checked before creation and compared to
+the verified OCI manifests/digests afterwards. Both image manifests and blobs
+must be retrievable without credentials before any public release. The Docker
+image uses a version tag and immutable digest, not a mutable `latest` tag.
 
-Partial failures can leave reserved objects, image tags, draft or public GitHub
-release assets. These are not transactions across providers; the stable pointer
-remains old until all checks pass. Preserve the candidate artifacts (retained 14
-days) and rerun the same publication while main remains at that SHA. Do not
-rebuild, delete the reservation or overwrite differing content to force a retry.
-If artifacts expire, main moves, or a provider conflict cannot be safely fixed,
-stop; investigate, abandon that version and use a reviewed version bump for a
-new candidate. No automated rollback or deletion. A stale CDN read after a
-successful latest CAS can fail the job; correct the cache and rerun. Release
-immutability is operational, not cryptographic signing; registry/publication
-credentials have not been tested with real providers by PR checks.
+The draft receives all versioned assets, including identical `release.json` and
+`latest.json`, plus `SHA256SUMS`. The job publishes without explicitly selecting
+Latest, checks every versioned public asset anonymously, then explicitly selects
+Latest and verifies the stable redirect's content. It rejects a semantic-version
+downgrade of the current Latest. GitHub controls release discovery and redirects:
+this is not an atomic pointer transaction and a public release may be discoverable
+before the last check, especially the first release. GHCR and GitHub lack
+conditional tag/Latest updates; no other writers may modify tags, releases or
+package versions during publication.
+
+Partial failures can leave tags, image versions, a reserved draft, or public
+assets. Rerun the same publication with the same candidate ID and main SHA
+(artifacts retained 14 days); do not delete a reservation, overwrite conflicting
+bytes or rebuild to force a retry. If main moves, artifacts expire, or conflicts
+cannot safely be resolved, stop and use a reviewed version bump if a version was
+reserved. No automated rollback. Release immutability is operational, not
+cryptographic signing; PR checks do not exercise real publication credentials.
+
+## Optional R2 mirror (not needed for release)
+
+Only if an operator deliberately passes `mirror_r2=true`, the job additionally
+copies the same verified GitHub assets to the existing configured public bucket.
+The canonical manifest still links to GitHub; the mirror is a byte-identical
+copy, not a separate release authority. The mirror can be omitted indefinitely.
+No Cloudflare or DNS provisioning is performed by this workflow. If an existing
+mirror is wanted, its environment-only configuration is:
+
+| Kind | Name | Value |
+|---|---|---|
+| Variable | `R2_ENDPOINT` | `https://ACCOUNT_ID.r2.cloudflarestorage.com` (32 lowercase hex digits) |
+| Variable | `R2_BUCKET` | Dedicated distribution bucket |
+| Variable | `DOWNLOAD_BASE_URL` | Existing public HTTPS bucket origin (no slash) |
+| Secret | `R2_ACCESS_KEY_ID` | Bucket-scoped Object Read & Write token key |
+| Secret | `R2_SECRET_ACCESS_KEY` | Bucket-scoped token secret |
+
+The optional mirror copies `releases/vVERSION/*` using conditional immutable
+writes with SHA256 readback; verifies the public mirror bytes; then updates its
+own `/latest.json` using CAS and monotonic version checks. Mirror failure after
+GitHub promotion fails the job, but does not undo the public GitHub release.
+Retry the same candidate or leave the mirror unused. Mirror consumers should
+avoid stale caches for `/latest.json` and missing assets; any browser CORS policy
+must be provided by the mirror operator. None of this is required for GitHub.
 
 ## Native downloads and requirements
 
@@ -139,7 +144,7 @@ static executables or reproducible builds. No developer toolchain at runtime.
 Example Linux x64 (select the matching archive on other platforms):
 
 ```sh
-base=https://downloads.dispositor.dev/releases/v0.1.0
+base=https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0
 curl -fLO "$base/dispositor-0.1.0-linux-x86_64.tar.gz"
 curl -fLO "$base/SHA256SUMS"
 grep '  dispositor-0.1.0-linux-x86_64.tar.gz$' SHA256SUMS > archive.sha256 && shasum -a 256 -c archive.sha256
@@ -166,8 +171,8 @@ and the digest from `latest.json` for immutable operation:
 ```sh
 docker run --rm ghcr.io/entasislabs/dispositor:0.1.0 demo orders
 # jq reads the public stable pointer; use the digest printed there.
-export DISPOSITOR_IMAGE=$(curl -fsS https://downloads.dispositor.dev/latest.json | jq -er .docker.digest)
-curl -fL https://downloads.dispositor.dev/releases/v0.1.0/compose.yaml -o compose.yaml
+export DISPOSITOR_IMAGE=$(curl -fsSL https://github.com/EntasisLabs/dispositor/releases/latest/download/latest.json | jq -er .docker.digest)
+curl -fL https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/compose.yaml -o compose.yaml
 docker compose run --rm orders
 # JSON prints retained_directory, e.g. /data/dispositor-orders-XXXXXX
 # Copy that exact directory from output:
@@ -209,16 +214,33 @@ cryptographic build provenance is claimed by this first pipeline.
 
 ## Website contract (schema version 1)
 
-Fetch `https://downloads.dispositor.dev/latest.json` with no cache, no credentials.
+Stable manifest: <https://github.com/EntasisLabs/dispositor/releases/latest/download/latest.json>.
+Versioned manifest: <https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/release.json>.
+Release page: <https://github.com/EntasisLabs/dispositor/releases/latest>.
+
+These URLs become live only after publication. GitHub redirects release downloads
+to its asset CDN; follow redirects (`curl -L`). Ordinary browser navigation or
+links to the versioned `downloads[].url` work without CORS or credentials. Do
+not assume a cross-origin JavaScript `fetch()` of the release asset URL works:
+GitHub and its redirect target control CORS/cache headers. For dynamic marketing
+pages, fetch the stable manifest server-side or in an existing site build, with
+redirect following, bounded timeout, schema validation and a short cache/revalidation
+policy. Serve it same-origin to browser code if needed. No site change is part
+of this work. GitHub's public REST API `https://api.github.com/repos/EntasisLabs/dispositor/releases/latest`
+supports cross-origin metadata reads and provides `assets[].browser_download_url`,
+but is rate limited and is not the manifest itself; it does not guarantee
+cross-origin access to the asset bytes. Do not expose credentials client-side or
+persist temporary signed CDN redirect URLs. A static page can simply link to the
+release page or the explicit versioned assets.
+
 Validate `schema_version == 1`, render `version`, `downloads[]` keyed by
 `platform` (`linux`/`macos`) and `arch` (`x86_64`/`arm64`); show `bytes` and
 `sha256`, link `url`, `checksums`, `release`, `compose`, `github_release`.
 Docker fields are `tag`, immutable `digest` reference, and verified `platforms`.
-Use the digest for commands, don't derive a tag called latest. Provide manual
+Use the digest for commands; don't derive a tag called latest. Provide manual
 platform selection, not an unsupported auto-detected download. Display an
 unavailable/error state on 404, schema mismatch or fetch failure. Do not fall
-back to a guessed URL. Versioned `release.json` is identical to `latest.json` at
-promotion. `SHA256SUMS` includes all native archives, Compose and release.json.
-See [example manifest](../distribution/latest.example.json) (fictional hashes,
-sizes and domain; not evidence of a release). No marketing repo changes needed:
-this is the integration hook for its download page.
+back to guessed URLs. Versioned `release.json` is identical to `latest.json`.
+`SHA256SUMS` includes all native archives, Compose, candidate reservation and
+both manifests (not itself). See [example manifest](../distribution/latest.example.json)
+(fictional hashes and sizes, not evidence of a release).

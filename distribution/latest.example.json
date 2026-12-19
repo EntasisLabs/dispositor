@@ -16,26 +16,26 @@
     {
       "platform": "linux",
       "arch": "x86_64",
-      "url": "https://downloads.dispositor.dev/releases/v0.1.0/dispositor-0.1.0-linux-x86_64.tar.gz",
+      "url": "https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/dispositor-0.1.0-linux-x86_64.tar.gz",
       "sha256": "87a95683de99318427743e59c84aa615e5f4c64a0469232e3393f723ee3b8dba",
       "bytes": 30
     },
     {
       "platform": "linux",
       "arch": "arm64",
-      "url": "https://downloads.dispositor.dev/releases/v0.1.0/dispositor-0.1.0-linux-arm64.tar.gz",
+      "url": "https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/dispositor-0.1.0-linux-arm64.tar.gz",
       "sha256": "17b7eb1dd60892f96e6f5c40fcb9a3ec7774d98fc3782e1fffca82701d1f5ba2",
       "bytes": 29
     },
     {
       "platform": "macos",
       "arch": "arm64",
-      "url": "https://downloads.dispositor.dev/releases/v0.1.0/dispositor-0.1.0-macos-arm64.tar.gz",
+      "url": "https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/dispositor-0.1.0-macos-arm64.tar.gz",
       "sha256": "bfd3e71eec1c96481ba4c657bc9cc63b847b5c62d9c293b86c0fd1fe0fe2371c",
       "bytes": 29
     }
   ],
-  "compose": "https://downloads.dispositor.dev/releases/v0.1.0/compose.yaml",
-  "checksums": "https://downloads.dispositor.dev/releases/v0.1.0/SHA256SUMS",
-  "release": "https://downloads.dispositor.dev/releases/v0.1.0/release.json"
+  "compose": "https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/compose.yaml",
+  "checksums": "https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/SHA256SUMS",
+  "release": "https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/release.json"
 }

@@ -8,6 +8,8 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+REPO = 'EntasisLabs/dispositor'
+RELEASE_BASE = f'https://github.com/{REPO}/releases'
 PLATFORMS = ('linux-x86_64', 'linux-arm64', 'macos-arm64')
 
 
@@ -28,12 +30,10 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def manifest(v, sha, base, image, files):
-    if not re.fullmatch(r'https://[a-zA-Z0-9.-]+', base):
-        raise ValueError('DOWNLOAD_BASE_URL must be an HTTPS origin without trailing slash')
+def manifest(v, sha, image, files):
     if not re.fullmatch(r'ghcr\.io/entasislabs/dispositor@sha256:[0-9a-f]{64}', image):
         raise ValueError('Invalid immutable image reference')
-    prefix = f'{base}/releases/v{v}'
+    prefix = f'{RELEASE_BASE}/download/v{v}'
     downloads = []
     for platform in PLATFORMS:
         name = f'dispositor-{v}-{platform}.tar.gz'
@@ -41,7 +41,7 @@ def manifest(v, sha, base, image, files):
         os, arch = platform.split('-')
         downloads.append(dict(platform=os, arch=arch, url=f'{prefix}/{name}', sha256=digest(path), bytes=path.stat().st_size))
     return dict(schema_version=1, version=v, channel='stable', commit=sha,
-                github_release=f'https://github.com/EntasisLabs/dispositor/releases/tag/v{v}',
+                github_release=f'{RELEASE_BASE}/tag/v{v}',
                 docker=dict(tag=f'ghcr.io/entasislabs/dispositor:{v}', digest=image, platforms=['linux/amd64', 'linux/arm64']),
                 downloads=downloads, compose=f'{prefix}/compose.yaml', checksums=f'{prefix}/SHA256SUMS', release=f'{prefix}/release.json')
 

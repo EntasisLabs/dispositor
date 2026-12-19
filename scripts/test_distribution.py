@@ -16,11 +16,18 @@ class Contract(unittest.TestCase):
             root = pathlib.Path(tmp)
             for p in d.PLATFORMS:
                 (root / f'dispositor-{d.version()}-{p}.tar.gz').write_bytes(p.encode())
-            m = d.manifest(d.version(), 'a'*40, 'https://downloads.example.com', 'ghcr.io/entasislabs/dispositor@sha256:'+'b'*64, root)
+            m = d.manifest(d.version(), 'a'*40, 'ghcr.io/entasislabs/dispositor@sha256:'+'b'*64, root)
             self.assertEqual(len(m['downloads']), 3)
             self.assertEqual(m['downloads'][0]['sha256'], d.digest(root / f'dispositor-{d.version()}-linux-x86_64.tar.gz'))
+            base = f'{d.RELEASE_BASE}/download/v{d.version()}'
+            self.assertEqual({(a['platform'], a['arch']) for a in m['downloads']},
+                             {('linux', 'x86_64'), ('linux', 'arm64'), ('macos', 'arm64')})
+            for download, platform in zip(m['downloads'], d.PLATFORMS):
+                self.assertEqual(download['url'], f'{base}/dispositor-{d.version()}-{platform}.tar.gz')
+            for key, name in [('compose', 'compose.yaml'), ('checksums', 'SHA256SUMS'), ('release', 'release.json')]:
+                self.assertEqual(m[key], f'{base}/{name}')
             with self.assertRaises(ValueError):
-                d.manifest(d.version(), 'a'*40, 'https://example.com/evil', m['docker']['digest'], root)
+                d.manifest(d.version(), 'a'*40, 'ghcr.io/entasislabs/dispositor:latest', root)
 
 # Import the executable without executing its entry point.
 import importlib.util
@@ -110,22 +117,96 @@ class Publication(unittest.TestCase):
                     (folder / 'image.oci.tar').write_bytes(plat.encode())
                     folders[plat] = folder
                 return folders
-            def release(*args):
+            def release(paths):
                 order.append('release')
+                assets = {p.name: p for p in paths}
+                self.assertEqual(assets['latest.json'].read_bytes(), assets['release.json'].read_bytes())
+                for name, path in assets.items():
+                    if name != 'SHA256SUMS':
+                        self.assertIn(f'{d.digest(path)}  {name}\n', assets['SHA256SUMS'].read_text())
                 if order.count('release') == 1:
                     raise RuntimeError('simulated release failure')
-            env = dict(DOWNLOAD_BASE_URL='https://downloads.example.com', AWS_ACCESS_KEY_ID='fixture', AWS_SECRET_ACCESS_KEY='fixture')
-            with patch.dict(os.environ, env), patch.object(p, 'preflight', return_value=(v, 'a'*40, '123')), \
+            env = dict(MIRROR_R2='true', DOWNLOAD_BASE_URL='https://downloads.example.com', AWS_ACCESS_KEY_ID='fixture', AWS_SECRET_ACCESS_KEY='fixture')
+            with patch.dict(os.environ, env, clear=True), patch.object(p, 'check_latest'), patch.object(p, 'preflight', return_value=(v, 'a'*40, '123')), \
                  patch.object(p, 'fetch_candidate', side_effect=candidate), patch.object(p, 'R2', return_value=store), \
-                 patch.object(p, 'publish_images', return_value=image), patch.object(p, 'github_release', side_effect=release), \
+                 patch.object(p, 'publish_images', return_value=image), patch.object(p, 'GitHubRelease') as github, \
                  patch.object(p, 'public_verify'):
+                github.return_value.publish.side_effect = release
                 with self.assertRaises(RuntimeError):
                     p.publish()
                 self.assertNotIn('latest.json', store.objects)
                 writes = len(store.writes)
                 p.publish()
-                self.assertEqual(len(store.writes), writes + 1)
+                self.assertEqual(writes, 0)
+                self.assertEqual(len(store.writes), 9)
                 self.assertEqual(store.objects['latest.json'], store.objects[f'releases/v{v}/release.json'])
+                with patch.dict(os.environ, {}, clear=True), patch.object(p, 'R2') as disabled:
+                    p.publish()
+                    disabled.assert_not_called()
+                with patch.dict(os.environ, {'MIRROR_R2': 'true'}, clear=True):
+                    before = len(order)
+                    with self.assertRaises(ValueError):
+                        p.publish()
+                    self.assertEqual(len(order), before + 1)  # primary finished before mirror error
+
+    def test_default_never_touches_r2_even_with_stale_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'DOWNLOAD_BASE_URL': 'invalid'}, clear=True), patch.object(p, 'R2') as r2:
+            self.assertIsNone(p.mirror_config(pathlib.Path(tmp)))
+            r2.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'MIRROR_R2': 'true'}, clear=True):
+            with self.assertRaises(ValueError):
+                p.mirror_config(pathlib.Path(tmp))
+
+    def test_reservation_rejects_different_candidate_without_clobber(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'candidate.json'
+            path.write_bytes(b'original reservation')
+            release = p.GitHubRelease.__new__(p.GitHubRelease)
+            release.tag, release.id = 'v1.0.0', 1
+            existing = {'draft': True, 'assets': [{'name': path.name, 'digest': 'sha256:' + d.digest(path)}]}
+            with patch.object(release, 'read', return_value=existing), patch.object(p.subprocess, 'run') as run:
+                release.asset(path)
+                path.write_bytes(b'different candidate')
+                with self.assertRaises(ValueError):
+                    release.asset(path)
+                run.assert_not_called()
+
+    def test_anonymous_registry_inspection_ignores_saved_credentials(self):
+        with patch.object(p.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'{}', b'')) as run:
+            p.raw_image(p.IMAGE + ':0.1.0', None)
+            self.assertIn('--no-creds', run.call_args.args[0])
+            self.assertNotIn('--authfile', run.call_args.args[0])
+
+    def test_latest_rejects_downgrade(self):
+        with patch.object(p, 'optional_gh', return_value={'tag_name': 'v1.10.0'}):
+            with self.assertRaises(ValueError):
+                p.check_latest('1.9.0')
+            p.check_latest('1.10.0')
+            p.check_latest('2.0.0')
+
+    def test_github_latest_only_after_public_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'latest.json'
+            path.write_bytes(b'manifest')
+            release = p.GitHubRelease.__new__(p.GitHubRelease)
+            release.tag, release.v, release.id = 'v1.0.0', '1.0.0', 1
+            draft = {'draft': True, 'assets': []}
+            public = {'draft': False, 'assets': []}
+            with patch.object(release, 'read', side_effect=[draft, draft, public]), patch.object(release, 'asset'), \
+                 patch.object(p, 'preflight'), patch.object(p, 'check_latest'), patch.object(p.subprocess, 'run') as run, \
+                 patch.object(p, 'public_verify', side_effect=ValueError('wrong bytes')):
+                with self.assertRaises(ValueError):
+                    release.publish([path])
+                self.assertEqual(run.call_count, 1)
+                self.assertIn('--latest=false', run.call_args.args[0])
+            with patch.object(release, 'read', return_value=public), patch.object(release, 'asset'), \
+                 patch.object(p, 'preflight'), patch.object(p, 'check_latest', return_value=None), \
+                 patch.object(p.subprocess, 'run') as run, patch.object(p, 'gh', return_value={'id': 1}), \
+                 patch.object(p, 'public_verify') as verify:
+                release.publish([path])
+                self.assertIn('--latest=true', run.call_args.args[0])
+                self.assertEqual(verify.call_args_list[0].args[0], f'{d.RELEASE_BASE}/download/v1.0.0/latest.json')
+                self.assertEqual(verify.call_args_list[1].args[0], f'{d.RELEASE_BASE}/latest/download/latest.json')
 
     def test_r2_errors_are_not_absence(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'R2_ENDPOINT': 'https://'+'a'*32+'.r2.cloudflarestorage.com', 'R2_BUCKET': 'fixture'}):

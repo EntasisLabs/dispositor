@@ -13,7 +13,7 @@ import zipfile
 
 import distribution as d
 
-REPO = 'EntasisLabs/dispositor'
+REPO = d.REPO
 IMAGE = 'ghcr.io/entasislabs/dispositor'
 
 
@@ -152,7 +152,7 @@ def may_promote(old, new):
 
 
 def raw_image(ref, auth):
-    r = subprocess.run(['skopeo', 'inspect', '--authfile', str(auth), '--raw', f'docker://{ref}'], capture_output=True)
+    r = subprocess.run(['skopeo', 'inspect', *(['--no-creds'] if auth is None else ['--authfile', str(auth)]), '--raw', f'docker://{ref}'], capture_output=True)
     if r.returncode:
         if b'manifest unknown' in r.stderr.lower() or b'name unknown' in r.stderr.lower():
             return None
@@ -187,13 +187,14 @@ def publish_images(v, candidates, root):
     require_equal({entry['platform']['architecture']: entry['digest'] for entry in descriptors if entry['platform']['os'] == 'linux'}, refs, ref)
     immutable = IMAGE + '@sha256:' + sha_bytes(existing)
     # Public customers must be able to fetch both index and architecture manifests without credentials.
-    anonymous = root / 'anonymous.json'
-    anonymous.write_text('{"auths":{}}')
-    require_equal(raw_image(immutable, anonymous), existing, 'public image index')
+    try:
+        require_equal(raw_image(immutable, None), existing, 'public image index')
+    except RuntimeError as exc:
+        raise RuntimeError('GHCR anonymous index unavailable; verify package public visibility and retry the same candidate') from exc
     for arch, digest in refs.items():
-        require_equal(raw_image(f'{IMAGE}@{digest}', anonymous), (candidates['linux-x86_64' if arch == 'amd64' else 'linux-arm64'] / 'image-manifest.json').read_bytes(), 'public image manifest')
+        require_equal(raw_image(f'{IMAGE}@{digest}', None), (candidates['linux-x86_64' if arch == 'amd64' else 'linux-arm64'] / 'image-manifest.json').read_bytes(), 'public image manifest')
     for arch, digest in refs.items():
-        subprocess.run(['skopeo', 'copy', '--preserve-digests', '--src-authfile', str(anonymous), f'docker://{IMAGE}@{digest}', f'oci:{root / ("public-image-" + arch)}:verified'], check=True)
+        subprocess.run(['skopeo', 'copy', '--preserve-digests', '--src-no-creds', f'docker://{IMAGE}@{digest}', f'oci:{root / ("public-image-" + arch)}:verified'], check=True)
     return immutable
 
 
@@ -202,58 +203,110 @@ def public_verify(url, path):
         require_equal(hashlib.file_digest(response, 'sha256').hexdigest(), d.digest(path), url)
 
 
-def github_release(v, sha, files):
-    tag = f'v{v}'
-    # gh api errors other than 404 must abort; never infer absence from network failure.
-    def optional(path):
-        r = subprocess.run(['gh', 'api', f'repos/{REPO}/{path}'], capture_output=True)
-        if r.returncode:
-            if b'HTTP 404' in r.stderr:
-                return None
-            raise RuntimeError('GitHub read failed')
-        return json.loads(r.stdout)
-    ref = optional(f'git/ref/tags/{tag}')
-    if ref is None:
-        subprocess.run(['gh', 'api', '-X', 'POST', f'repos/{REPO}/git/refs', '-f', f'ref=refs/tags/{tag}', '-f', f'sha={sha}'], check=True)
-        ref = gh(f'git/ref/tags/{tag}')
-    require_equal((ref['object']['type'], ref['object']['sha']), ('commit', sha), 'tag')
-    def find_release():
-        # List authenticated releases, including drafts; tag endpoint is documented for published releases.
+def optional_gh(path):
+    # Only an explicit 404 means absence; other failures must abort.
+    r = subprocess.run(['gh', 'api', f'repos/{REPO}/{path}'], capture_output=True)
+    if r.returncode:
+        if b'HTTP 404' in r.stderr:
+            return None
+        raise RuntimeError('GitHub read failed')
+    return json.loads(r.stdout)
+
+
+def check_latest(v):
+    latest = optional_gh('releases/latest')
+    if latest is not None:
+        tag = latest['tag_name']
+        if not tag.startswith('v'):
+            raise ValueError('Unexpected existing latest tag')
+        # Use the same strict numeric comparison as the optional mirror.
+        may_promote({'version': tag[1:]}, {'version': v})
+    return latest
+
+
+class GitHubRelease:
+    def __init__(self, v, sha, reservation):
+        self.tag = f'v{v}'
+        self.v = v
+        ref = optional_gh(f'git/ref/tags/{self.tag}')
+        if ref is None:
+            subprocess.run(['gh', 'api', '-X', 'POST', f'repos/{REPO}/git/refs', '-f', f'ref=refs/tags/{self.tag}', '-f', f'sha={sha}'], check=True)
+            ref = gh(f'git/ref/tags/{self.tag}')
+        require_equal((ref['object']['type'], ref['object']['sha']), ('commit', sha), 'tag')
+        release = self.find()
+        if release is None:
+            subprocess.run(['gh', 'release', 'create', self.tag, '--repo', REPO, '--verify-tag', '--draft', '--latest=false', '--title', f'Dispositor {v}', '--notes', f'Source commit: {sha}'], check=True)
+            release = self.find()
+            if release is None:
+                raise ValueError('Draft creation not visible')
+        self.id = release['id']
+        if release['prerelease']:
+            raise ValueError('Expected stable release')
+        # Reserve exact run and bytes before any registry mutation. Never adopt
+        # a populated release without a matching existing reservation.
+        if release['assets'] and not any(a['name'] == reservation.name for a in release['assets']):
+            raise ValueError('Existing release lacks candidate reservation')
+        self.asset(reservation)
+
+    def find(self):
         pages = json.loads(cmd('gh', 'api', '--paginate', '--slurp', f'repos/{REPO}/releases?per_page=100'))
-        matches = [r for page in pages for r in page if r['tag_name'] == tag]
+        matches = [r for page in pages for r in page if r['tag_name'] == self.tag]
         if len(matches) > 1:
             raise ValueError('Multiple releases for tag')
         return matches[0] if matches else None
-    release = find_release()
-    if release is None:
-        subprocess.run(['gh', 'release', 'create', tag, '--repo', REPO, '--verify-tag', '--draft', '--title', f'Dispositor {v}', '--notes', f'Source commit: {sha}'], check=True)
-        release = find_release()
-        if release is None:
-            raise ValueError('Draft creation not visible')
-    assets = {a['name']: a for a in release['assets']}
-    if set(assets) - {p.name for p in files}:
-        raise ValueError('Unexpected existing GitHub assets')
-    for path in files:
+
+    def read(self):
+        return gh(f'releases/{self.id}')
+
+    def asset(self, path):
+        release = self.read()
+        assets = {a['name']: a for a in release['assets']}
         if path.name not in assets:
             if not release['draft']:
                 raise ValueError('Published GitHub release missing assets')
-            subprocess.run(['gh', 'release', 'upload', tag, str(path), '--repo', REPO], check=True)
-        asset = next(a for a in gh(f'releases/{release["id"]}')['assets'] if a['name'] == path.name)
+            subprocess.run(['gh', 'release', 'upload', self.tag, str(path), '--repo', REPO], check=True)
+        asset = next(a for a in self.read()['assets'] if a['name'] == path.name)
         require_equal(asset.get('digest'), 'sha256:' + d.digest(path), path.name)
-    if release['draft']:
-        subprocess.run(['gh', 'release', 'edit', tag, '--repo', REPO, '--draft=false', '--latest=false'], check=True)
-    require_equal(gh(f'releases/{release["id"]}')['draft'], False, 'GitHub release visibility')
-    for path in files:
-        public_verify(f'https://github.com/{REPO}/releases/download/{tag}/{path.name}', path)
+
+    def publish(self, files):
+        if {a['name'] for a in self.read()['assets']} - {p.name for p in files}:
+            raise ValueError('Unexpected existing GitHub assets')
+        for path in files:
+            self.asset(path)
+        preflight()
+        check_latest(self.v)
+        if self.read()['draft']:
+            subprocess.run(['gh', 'release', 'edit', self.tag, '--repo', REPO, '--draft=false', '--latest=false'], check=True)
+        require_equal(self.read()['draft'], False, 'GitHub release visibility')
+        for path in files:
+            public_verify(f'{d.RELEASE_BASE}/download/{self.tag}/{path.name}', path)
+        # Only select Latest after checking all public versioned bytes. GitHub
+        # owns the redirect (not a separate, transactionally updated object).
+        preflight()
+        latest = check_latest(self.v)
+        if latest is None or latest['id'] != self.id:
+            subprocess.run(['gh', 'release', 'edit', self.tag, '--repo', REPO, '--latest=true'], check=True)
+        require_equal(gh('releases/latest')['id'], self.id, 'GitHub latest release')
+        public_verify(f'{d.RELEASE_BASE}/latest/download/latest.json', next(p for p in files if p.name == 'latest.json'))
+
+
+def mirror_config(root):
+    enabled = os.environ.get('MIRROR_R2', 'false')
+    if enabled == 'false':
+        return None
+    if enabled != 'true':
+        raise ValueError('MIRROR_R2 must be true or false')
+    if not all(os.environ.get(k) for k in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY')):
+        raise ValueError('Missing optional R2 environment secrets')
+    base = os.environ['DOWNLOAD_BASE_URL']
+    if not re.fullmatch(r'https://[a-zA-Z0-9.-]+', base):
+        raise ValueError('Invalid mirror download origin')
+    return R2(root), base
 
 
 def publish():
     v, sha, run = preflight()
-    if not all(os.environ.get(k) for k in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY')):
-        raise ValueError('Missing R2 environment secrets')
-    base = os.environ['DOWNLOAD_BASE_URL']
-    if not re.fullmatch(r'https://[a-zA-Z0-9.-]+', base):
-        raise ValueError('Invalid download origin')
+    check_latest(v)
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         candidates = fetch_candidate(run, sha, v, root)
@@ -264,26 +317,30 @@ def publish():
             name = f'dispositor-{v}-{platform}.tar.gz'
             shutil.move(folder / name, files / name)
         shutil.copy(d.ROOT / 'distribution/compose.yaml', files)
-        reservation = root / 'candidate.json'
-        reservation.write_bytes(canonical(dict(version=v, sha=sha, run=run, base=base,
+        reservation = files / 'candidate.json'
+        reservation.write_bytes(canonical(dict(version=v, sha=sha, run=run,
             files={p.name: d.digest(p) for p in sorted(files.iterdir())},
             images={p: d.digest(f / 'image.oci.tar') for p, f in candidates.items() if p.startswith('linux')})))
-        r2 = R2(root)
-        prefix = f'releases/v{v}/'
-        # Reserve version before any registry/tag mutation. Exact same candidate only on retry.
         preflight()
-        r2.immutable(prefix + 'candidate.json', reservation)
+        release = GitHubRelease(v, sha, reservation)
         image = publish_images(v, candidates, root)
-        (files / 'release.json').write_bytes(canonical(d.manifest(v, sha, base, image, files)))
+        manifest = canonical(d.manifest(v, sha, image, files))
+        (files / 'release.json').write_bytes(manifest)
+        (files / 'latest.json').write_bytes(manifest)
         (files / 'SHA256SUMS').write_text(''.join(f'{d.digest(p)}  {p.name}\n' for p in sorted(files.iterdir())))
         paths = sorted(files.iterdir())
-        for p in paths:
-            r2.immutable(prefix + p.name, p)
-            public_verify(f'{base}/{prefix}{p.name}', p)
-        preflight()
-        github_release(v, sha, paths)
-        r2.latest(files / 'release.json')
-        public_verify(f'{base}/latest.json', files / 'release.json')
+        release.publish(paths)
+        # Optional mirror is downstream of the authoritative GitHub release.
+        # Mirror failure does not roll back a successful GitHub publication.
+        mirror = mirror_config(root)
+        if mirror is not None:
+            r2, base = mirror
+            prefix = f'releases/v{v}/'
+            for p in paths:
+                r2.immutable(prefix + p.name, p)
+                public_verify(f'{base}/{prefix}{p.name}', p)
+            r2.latest(files / 'release.json')
+            public_verify(f'{base}/latest.json', files / 'release.json')
 
 
 if __name__ == '__main__':
