@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "dispositor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "dispositor-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "dispositor-grapheme"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dispositor-core",
  "grapheme-artifact",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "dispositor-grpc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dispositor",
  "http",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "dispositor-mllp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dispositor",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "dispositor-rabbitmq"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dispositor",
  "futures-util",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "dispositord"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum 0.8.9",

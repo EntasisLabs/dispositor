@@ -47,6 +47,10 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: bash scripts/distribution-image.sh "$RUNNER_TEMP/distribution" "$PLATFORM"
+      - name: Record exact candidate SHA-256 digests
+        run: |
+          cd "$RUNNER_TEMP/distribution"
+          shasum -a 256 * | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: distribution-${{ matrix.platform }}-${{ github.event.pull_request.head.sha || github.sha }}

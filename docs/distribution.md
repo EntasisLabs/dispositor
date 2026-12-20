@@ -1,9 +1,10 @@
 # Official distribution: setup, release, and installation
 
 This is an opt-in release system, not a deployment on every merge. Nothing in
-PR checks publishes anything. Until the first successful publication, the URLs
-below are examples, not live downloads. The existing Linux recovery CI remains
-required; the production profile is a separate candidate build.
+PR checks publishes anything. Version 0.1.0 is already published. The 0.2.0 examples below are prospective
+until that release is separately approved and published. The Linux recovery
+and pinned deterministic simulation jobs are both release gates; the production
+profile is a separate candidate build. See [0.2.0 release notes](release-0.2.0.md).
 
 ## GitHub-first setup
 
@@ -34,7 +35,7 @@ visibility change itself.
 
 ## Publication operator runbook
 
-After native review/integration, wait for exact-main Linux push CI, and start a
+After native review/integration, wait for both jobs in exact-main Linux push CI, and start a
 new manual candidate on that same SHA. For later releases update the workspace
 version and Cargo.lock together in a reviewed PR. Only stable
 `MAJOR.MINOR.PATCH` versions are supported (initial version `0.1.0`). Do not move
@@ -44,13 +45,15 @@ main during publication.
 repo=EntasisLabs/dispositor
 sha=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
 gh run list -R "$repo" -w linux.yml -b main --commit "$sha" --event push
-# Wait for the exact-SHA Linux push run to succeed.
+# Wait for the exact-SHA Linux push run to succeed (recovery AND simulation).
 gh workflow run distribution-candidate.yml -R "$repo" --ref main
 gh run list -R "$repo" -w distribution-candidate.yml -b main --commit "$sha" --event workflow_dispatch
 # Set run to the numeric ID of that exact manual candidate.
 gh run watch "$run" -R "$repo" --exit-status
+# STOP here unless publication has been separately authorized.
+# Confirm main is still $sha and review the release notes.
 gh workflow run distribution-publish.yml -R "$repo" --ref main \
-  -f version=0.1.0 -f candidate_run="$run" -f confirm=true -f mirror_r2=false
+  -f version=0.2.0 -f candidate_run="$run" -f confirm=true -f mirror_r2=false
 gh run list -R "$repo" -w distribution-publish.yml -b main --commit "$sha"
 # Review/approve the actual distribution-release job for this SHA/run via
 # GitHub's existing environment approval mechanism; do not bypass it.
@@ -62,9 +65,12 @@ curl -fsSL https://github.com/EntasisLabs/dispositor/releases/latest/download/la
 The previous successful candidate `50422687918` is at `94dcf7b`; it cannot be
 promoted by an updated main workflow at a different SHA. Generate a new candidate
 after integration (all three native jobs and the contract job must pass).
+The candidate prints SHA-256 digests of exact artifact members in its job
+summaries. The Linux jobs explicitly verify the exported and reimported image
+architecture (amd64/arm64). PR candidates are review evidence only.
 The read-only preflight validates official repo/main, exact checkout SHA and
 current main, workspace version, successful manual candidate workflow and
-exact-main successful Linux push CI. The protected job repeats these checks,
+exact-main successful Linux push CI (both recovery and simulation). The protected job repeats these checks,
 validates candidate archive digests and metadata and promotes the exact bytes
 without rebuilding. A PR run is not eligible.
 
@@ -141,15 +147,16 @@ follow Apple's documented per-app approval process if necessary; don't disable
 system protections. These are optimized standalone daemon+demo packages, not
 static executables or reproducible builds. No developer toolchain at runtime.
 
-Example Linux x64 (select the matching archive on other platforms):
+Example Linux x64 **after 0.2.0 publication** (select the matching archive on
+other platforms; use the currently published version in the meantime):
 
 ```sh
-base=https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0
-curl -fLO "$base/dispositor-0.1.0-linux-x86_64.tar.gz"
+base=https://github.com/EntasisLabs/dispositor/releases/download/v0.2.0
+curl -fLO "$base/dispositor-0.2.0-linux-x86_64.tar.gz"
 curl -fLO "$base/SHA256SUMS"
-grep '  dispositor-0.1.0-linux-x86_64.tar.gz$' SHA256SUMS > archive.sha256 && shasum -a 256 -c archive.sha256
-tar -xzf dispositor-0.1.0-linux-x86_64.tar.gz
-cd dispositor-0.1.0-linux-x86_64
+grep '  dispositor-0.2.0-linux-x86_64.tar.gz$' SHA256SUMS > archive.sha256 && shasum -a 256 -c archive.sha256
+tar -xzf dispositor-0.2.0-linux-x86_64.tar.gz
+cd dispositor-0.2.0-linux-x86_64
 ./dispositord demo orders --json
 ```
 
@@ -165,14 +172,15 @@ The runtime is Ubuntu 24.04 with only necessary runtime libraries, no Rust/Cargo
 or build tree, UID/GID `10001:10001`. The same archive used for native smoke is
 copied into the image; the exported OCI archive is reimported and tested on each
 native Linux architecture. Docker Engine with Compose v2 is required; Docker
-Desktop Linux VM on Mac is not separately attested. Use the tag for convenience
-and the digest from `latest.json` for immutable operation:
+Desktop Linux VM on Mac is not separately attested. After 0.2.0 publication, use the tag for convenience
+and the digest from `latest.json` for immutable operation (before publication,
+use the currently published version consistently):
 
 ```sh
-docker run --rm ghcr.io/entasislabs/dispositor:0.1.0 demo orders
+docker run --rm ghcr.io/entasislabs/dispositor:0.2.0 demo orders
 # jq reads the public stable pointer; use the digest printed there.
 export DISPOSITOR_IMAGE=$(curl -fsSL https://github.com/EntasisLabs/dispositor/releases/latest/download/latest.json | jq -er .docker.digest)
-curl -fL https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/compose.yaml -o compose.yaml
+curl -fL https://github.com/EntasisLabs/dispositor/releases/download/v0.2.0/compose.yaml -o compose.yaml
 docker compose run --rm orders
 # JSON prints retained_directory, e.g. /data/dispositor-orders-XXXXXX
 # Copy that exact directory from output:
@@ -215,10 +223,11 @@ cryptographic build provenance is claimed by this first pipeline.
 ## Website contract (schema version 1)
 
 Stable manifest: <https://github.com/EntasisLabs/dispositor/releases/latest/download/latest.json>.
-Versioned manifest: <https://github.com/EntasisLabs/dispositor/releases/download/v0.1.0/release.json>.
+Versioned manifest: <https://github.com/EntasisLabs/dispositor/releases/download/v0.2.0/release.json>.
 Release page: <https://github.com/EntasisLabs/dispositor/releases/latest>.
 
-These URLs become live only after publication. GitHub redirects release downloads
+The versioned 0.2.0 URL becomes live only after publication; the stable pointer
+continues to resolve to the latest published release. GitHub redirects release downloads
 to its asset CDN; follow redirects (`curl -L`). Ordinary browser navigation or
 links to the versioned `downloads[].url` work without CORS or credentials. Do
 not assume a cross-origin JavaScript `fetch()` of the release asset URL works:

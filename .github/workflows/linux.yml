@@ -76,3 +76,56 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  simulation:
+    name: Linux / pinned deterministic reliability lab
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      GIT_TERMINAL_PROMPT: '0'
+      DISPOSITOR_SIM_GENERATE_SEED: '43'
+      DISPOSITOR_SIM_RECORDS: '3'
+      DISPOSITOR_SIM_PAGE_SIZE: '2'
+      DISPOSITOR_SIM_FANOUT: '2'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Prepare hosted Linux simulation builder
+        run: |
+          test "$(uname -m)" = x86_64
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake pkg-config protobuf-compiler libssl-dev
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - name: Exact-head locked simulation overlay
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          bash scripts/sim-stasis-overlay.sh "$RUNNER_TEMP/simulation"
+          evidence="$RUNNER_TEMP/simulation/evidence"
+          test "$(cat "$evidence/dispositor-oid")" = "$EXPECTED_SHA"
+          cmp scripts/sim-stasis-overlay.Cargo.lock "$evidence/Cargo.lock"
+          git diff --exit-code HEAD
+          # Require actual replay, exploration, and process artifacts, not a
+          # successful cargo invocation that accidentally selected zero tests.
+          for file in deterministic-a.json deterministic-b.json tape.json \
+            resolved-scenario.json generated-deterministic.json generated-tape.json \
+            generated-resolved-scenario.json generated-process.json real-process.json \
+            acceptance-gap.json concurrent-a.json concurrent-b.json \
+            explore-{0,1,2}-{81,82,83}.json; do
+            test -s "$evidence/$file"
+          done
+      - name: Upload simulation evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: simulation-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/simulation/evidence/
+          if-no-files-found: error
+          retention-days: 14

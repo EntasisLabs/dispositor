@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/dispositor-core", "crates/dispositor", "crates/dispositord", "crates/dispositor-grapheme", "crates/dispositor-rabbitmq", "crates/dispositor-mllp", "crates/dispositor-grpc"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 

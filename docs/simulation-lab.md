@@ -24,14 +24,26 @@ scripts/sim-stasis-overlay.sh /path/to/new/lab-output
 ```
 
 The overlay archives the committed Dispositor tree, patches only the copied
-manifest and resolves a separate lockfile using the exact public Stasis Git
-revision. Both `stasis-rs` and `stasis-sim` use that same source, ensuring
-compatible Rust types. It retains OIDs, dependency tree, lockfile, lock hash,
-logs and artifacts. Keep the generated workspace for locked reruns; the first
-resolution is performed in the overlay, not the production checkout. The script is suitable for a standalone Linux CI step running the bounded
-default suite and retaining `evidence/`. Automatic workflow wiring is deferred
-because the current GitHub credential lacks workflow scope. Existing CI
-continues to run the locked registry-based tests and candidate job.
+manifest and installs the separately committed `scripts/sim-stasis-overlay.Cargo.lock`.
+All three Stasis packages (`stasis-rs`, `stasis-rs-macros`, `stasis-sim`) must
+resolve from the exact public Git revision above. Cargo runs with `--locked`;
+there is no dependency resolution on the normal gate. It retains OIDs,
+toolchain, dependency tree, lockfile, lock hash, logs and artifacts. Keep the
+generated workspace for locked reruns. When intentionally refreshing the overlay
+for dependency or workspace version changes, run the script with
+`--refresh-lock` on Linux, review the generated `evidence/Cargo.lock` and copy
+it to `scripts/sim-stasis-overlay.Cargo.lock` in a reviewed commit. Never copy
+it over the production lockfile.
+
+The Linux verification workflow runs the bounded overlay suite as a separate,
+required-for-release job on the exact PR head, main push and manual dispatch.
+It pins Rust 1.100.0, the overlay lock and the default generated input (seed 43,
+3 records, page size 2, fanout 2); the fixed scenario is committed. It requires
+replay, exploration and process evidence, including the acceptance gap and
+independent ledgers. Evidence is uploaded even on failure when available.
+The normal locked registry-based recovery and candidate job remains unchanged.
+Publication preflight requires the entire exact-main Linux push run to succeed,
+including the simulation job. No retained scale-case success is implied.
 
 `DISPOSITOR_SIM_SCENARIO=/path/to/scenario.json` selects an already resolved
 scenario for both runners. Without it the fixed input is seed 42. The overlay
