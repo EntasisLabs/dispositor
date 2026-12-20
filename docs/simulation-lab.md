@@ -1,9 +1,9 @@
 # Dispositor reliability lab (v1)
 
 Linux-only integration campaign, dev-only. Ordinary SDK tests use the
-published locked Stasis 0.18.0. The isolated lab uses the GitHub Stasis
-integration revision `fb7b5301691523221a20ce790669f94427be4f20`
-([Stasis PR #56](https://github.com/EntasisLabs/stasis/pull/56)), which contains
+published locked Stasis 0.18.0. The isolated lab uses GitHub Stasis `main`
+revision `7014f3cc5cc157e5b548b59620610e3b0f6cc4cd`
+(merged [Stasis PR #56](https://github.com/EntasisLabs/stasis/pull/56)), which contains
 the historically verified scheduler tip `9b7020b5cb965ec4b6fe7fd2c2c2cfb5e7a77a3c`.
 Production Stasis source, manifest semantics and executable features stay
 unchanged; the additional locked fake-rs/rand dependencies are dev-only.
@@ -195,6 +195,4 @@ cargo test --locked -j2 -p dispositor --lib \
 Repeat in a separate process with `DISPOSITOR_SIM_TAPE` pointing at the first
 run's tape and a new artifact directory. Compare complete inspections and
 ordered traces as well as the replay tape. The default CI suite does not run
-this retained-artifact scale campaign. No new local verification was performed
-for the GitHub integration revision; CI must validate its dependency resolution
-and behavior.
+this retained-artifact scale campaign.

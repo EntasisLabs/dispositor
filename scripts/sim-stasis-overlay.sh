@@ -5,7 +5,7 @@ if [[ $(uname -s) != Linux ]]; then echo 'Linux lab only' >&2; exit 2; fi
 if [[ $# != 1 ]]; then echo "usage: $0 NEW_OUTPUT_DIR" >&2; exit 2; fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 url=https://github.com/EntasisLabs/stasis.git
-rev=fb7b5301691523221a20ce790669f94427be4f20
+rev=7014f3cc5cc157e5b548b59620610e3b0f6cc4cd
 [[ -z $(git -C "$root" status --porcelain) ]] || { echo "Dispositor checkout must be clean" >&2; exit 2; }
 # Single-use directory preserves source, generated lockfile and evidence.
 mkdir "$1"
