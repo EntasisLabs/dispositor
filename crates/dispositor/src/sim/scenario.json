@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "seed": 42,
+  "run": "lab-42",
+  "pages": [[{"id":"r1","amount":3},{"id":"r2","amount":7}],[{"id":"r3","amount":11}]],
+  "fault": {"kind":"applied_then_503","destination":"b","record":"r2","active_at_ms":0,"recover_at_ms":1000},
+  "expected": [
+    {"destination":"a","id":"r1","cents":300}, {"destination":"b","id":"r1","cents":300},
+    {"destination":"a","id":"r2","cents":700}, {"destination":"b","id":"r2","cents":700},
+    {"destination":"a","id":"r3","cents":1100}, {"destination":"b","id":"r3","cents":1100}
+  ]
+}

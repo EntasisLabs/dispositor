@@ -44,3 +44,6 @@ impl DurableTransform for dispositor_grapheme::GraphemeTransform {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod sim;
