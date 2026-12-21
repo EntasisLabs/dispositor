@@ -10,6 +10,12 @@ Webhook or scheduled pull → map records → deliver to one or more destination
 
 You describe the source, transform, and destinations in a YAML file called a **docket**. You supply the mapping logic; Dispositor handles scheduling, network I/O, and job state. Run it as a standalone service (`dispositord`) or embed it in a Rust application. No hosted control plane or AI service is required.
 
+## 0.2.0 — Reliability & Deterministic Simulation
+
+The 0.2.0 release is in preparation; see the [release notes](docs/release-0.2.0.md)
+and [reliability lab](docs/simulation-lab.md). Download the currently published
+version from [GitHub Releases](https://github.com/EntasisLabs/dispositor/releases).
+
 ## Try it locally
 
 Start with the **[Examples guide](examples/README.md)**. The [HTTP fan-out walkthrough](examples/README.md#1-send-one-webhook-to-two-destinations) sends a synthetic order to two local destinations and shows how to verify admission, an independent retry, and the bodies the destinations actually received.
